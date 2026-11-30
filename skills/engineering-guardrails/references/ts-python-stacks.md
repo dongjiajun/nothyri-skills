@@ -1,0 +1,25 @@
+# TypeScript / Web / Python 工程指南
+
+适用于 Node/TypeScript 单包、pnpm/Turbo Monorepo 及 Python 服务。**生态静态边界复用社区成熟工具，脚本轨仅承担索引同步与轻量化跨文件一致性校验**，禁止在无 AST 工具时用脆弱正则重写完整编译器。
+
+## 1. 混合 Monorepo 协同规则
+
+- **单一根 Runner 原则**：无论包含多少子包（如 `backend/` + `frontend/` + `apps/miniprogram/`），非 Java 脚本检查统一收敛在 **`<gitRoot>/scripts/guardrails/`** 下一份总入口（优先选用根部已有 `package.json` 的 `check-runner.mjs`），严禁在子包复制多份异构 Runner。
+- **跨容器 CI 兼容**：若仓库既有 CI job 拆分为无 JDK 的前端容器与无 Node 的后端容器，前端检查挂在根/前端 `verify` 脚本，后端护栏由 `mvn test` 原生 JUnit 承担，不在根脚本硬串跨运行时调用。
+
+## 2. TypeScript / Web 生态高 ROI 护栏清单
+
+| 检查维度 | 推荐载体（优先复用既有工具） | 落地标准 |
+|---|---|---|
+| 模块隔离与单向通信 | 既有 ESLint `no-restricted-imports`（或独立轻量 `dependency-cruiser`） | 禁止同级业务 `modules/` 间直接相互 import（强制走事件总线/公共契约）；禁止 UI 层反向引内部实现。 |
+| 共享包与 API 契约同步 | `scripts/guardrails/checks/check-contract-freshness.mjs` | 若存在 `openapi.yaml` + 生成 SDK 脚本（或 workspace 共享包），校验产物存在性、关键版本号对齐与显式导出。 |
+| 环境变量与密钥防线 | [`check-env-parity.mjs`](../assets/common/check-env-parity.mjs) | 演示完整 `BaselineRatchet` + `--prune-resolved`：核对 `.env.example` 与 `src/` 键集并扫描根 `.env*` 明文密钥（脱敏仅报键名）。 |
+| 工程索引与标杆链路 | [`check-index-sync.mjs`](../assets/common/check-index-sync.mjs) | 校验 `engineering-index.md` 链接、`golden-path` 与实数统计哨兵（挂载于根 `package.json` `verify`/`check`）。 |
+
+## 3. Python 工程高 ROI 护栏清单
+
+| 检查维度 | 推荐载体（优先复用既有工具） | 落地标准 |
+|---|---|---|
+| 分层依赖边界 | `import-linter`（若已有 `pyproject.toml` 可选加入 dev 依赖）或 `ruff` 规则 | 锁定 `api`/`routes` → `services` → `domain`/`repositories` 单向依赖与环路检测。 |
+| 配置与迁移安全 | `scripts/guardrails/checks/check_config_and_migrations.py` | 扫描非占位符明文凭据（使用 `redact_secrets` 脱敏）；若存在 Alembic/Django 迁移目录，校验唯一 head/版本递增与 SHA-256 防篡改清单。 |
+| 工程索引与标杆链路 | [`check_index_sync.py`](../assets/common/check_index_sync.py) | 校验索引相对链接、`golden-path`（兼容非 UTF-8 文件）与动态计数，挂载于 `pytest`/CI check 入口。 |
