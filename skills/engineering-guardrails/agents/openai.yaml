@@ -1,0 +1,5 @@
+interface:
+  display_name: "Engineering Guardrails"
+  short_description: "Add executable architecture, config, migration, and index guardrails on demand."
+policy:
+  allow_implicit_invocation: false

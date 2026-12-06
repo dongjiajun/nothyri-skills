@@ -1,6 +1,6 @@
 # nothyri-skills
 
-个人 Agent Skills 集合仓库，采用标准 `skills/<skill-name>/` 结构，兼容 `npx skills add`、Antigravity、Claude Code 与 Codex 等主流编码 Agent。
+个人 Agent Skills 集合仓库，采用标准 `skills/<skill-name>/` 结构，通过 `npx skills add` 与根 `AGENTS.md` 通用锚点实现跨 Antigravity、Claude Code、Codex（含 `agents/openai.yaml` 显式调用配置）与 Cursor 的一致协同体验。
 
 ## 目录结构
 
@@ -12,8 +12,15 @@ nothyri-skills/
     └── engineering-guardrails/
         ├── SKILL.md
         ├── README.md
+        ├── agents/
+        │   └── openai.yaml
         ├── references/
         ├── assets/
+        │   ├── common/
+        │   └── java-microservice/
+        │       ├── IndexGuardrailTest.java.tpl
+        │       ├── RepoGuardrailTest.java.tpl
+        │       └── ArchitectureGuardrailTest.java.tpl
         └── tests/
 ```
 
@@ -21,11 +28,11 @@ nothyri-skills/
 
 | Skill | 说明 | 文档 |
 |---|---|---|
-| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill：支持 Lite/Full 分级落地，通过语言原生测试与精简根部检查脚本，为 Java / TypeScript / Web / Python 工程建立可执行架构护栏与受检工程索引（含标杆链路）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
+| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill：支持 Lite/Full 分级落地，通过语言原生测试与精简根部检查脚本，为 Java / TypeScript / Web / Python 工程建立可执行架构护栏、受检工程索引（含标杆链路）与跨 Agent `AGENTS.md` 锚点。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
 
 ## 安装与使用
 
-通过 Skills CLI 安装全套或指定 Skill：
+通过 Skills CLI 安装全套或指定 Skill（兼容 Antigravity / Claude Code / Codex / Cursor）：
 
 ```bash
 npx skills add dongjiajun/nothyri-skills

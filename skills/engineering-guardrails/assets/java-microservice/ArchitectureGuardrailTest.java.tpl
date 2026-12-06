@@ -9,13 +9,15 @@ import static com.tngtech.archunit.library.freeze.FreezingArchRule.freeze;
 
 import com.tngtech.archunit.base.DescribedPredicate;
 import com.tngtech.archunit.core.domain.JavaAccess;
+import com.tngtech.archunit.core.domain.JavaAnnotation;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
+import com.tngtech.archunit.core.domain.JavaEnumConstant;
 import com.tngtech.archunit.core.domain.JavaField;
 import com.tngtech.archunit.core.domain.JavaMethod;
 import com.tngtech.archunit.core.domain.JavaMethodCall;
 import com.tngtech.archunit.core.domain.JavaModifier;
-import com.tngtech.archunit.core.domain.properties.CanBeAnnotated;
+import com.tngtech.archunit.core.domain.properties.HasAnnotations;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.junit.AnalyzeClasses;
 import com.tngtech.archunit.junit.ArchTest;
@@ -33,12 +35,18 @@ import java.util.concurrent.Executors;
  * [engineering-guardrails] Checkstyle-safe ArchUnit 1.4.1 guardrails for Java microservices.
  * Uses method-style @ArchTest declarations (camelCase) and excludes ..infrastructure.. from Persistence
  * so cross-cutting security/scheduler classes do not trigger false positives.
+ * Static-bytecode boundaries: invokedynamic (lambdas/method refs), TransactionTemplate, and interface dispatch.
  * Snapshots live in src/test/resources/guardrails-archunit-store.
+ *
+ * @guardrails-version 2.0
  */
 @AnalyzeClasses(packages = "{{ROOT_PACKAGE}}", importOptions = ImportOption.DoNotIncludeTests.class)
 public class ArchitectureGuardrailTest {
 
     private static final int MAX_REMOTE_CALL_DEPTH = 3;
+    private static final String SPRING_TX = "org.springframework.transaction.annotation.Transactional";
+    private static final String JAKARTA_TX = "jakarta.transaction.Transactional";
+    private static final String JAVAX_TX = "javax.transaction.Transactional";
 
     // 1. Forbid upward leaks and skip-layer persistence access (optional layers avoid failures in 3-tier services)
     @ArchTest
@@ -68,13 +76,12 @@ public class ArchitectureGuardrailTest {
         ).check(classes);
     }
 
-    // 3. Prohibit blocking remote HTTP/RPC calls inside @Transactional boundaries (method or class level)
+    // 3. Prohibit blocking remote HTTP/RPC calls inside active @Transactional boundaries (method or class level)
     @ArchTest
     void transactionalBoundariesMustNotCallRemoteClients(JavaClasses classes) {
         freeze(
                 methods()
-                        .that(areAnnotatedWithTransactional())
-                        .or().areDeclaredInClassesThat(areAnnotatedWithTransactional())
+                        .that(haveActiveTransaction())
                         .should(notCallRemoteClients())
                         .allowEmptyShould(true)
         ).check(classes);
@@ -108,21 +115,59 @@ public class ArchitectureGuardrailTest {
         };
     }
 
-    private static <T extends CanBeAnnotated> DescribedPredicate<T> areAnnotatedWithTransactional() {
-        return new DescribedPredicate<T>("be meta-annotated with @Transactional") {
+    private static DescribedPredicate<JavaMethod> haveActiveTransaction() {
+        return new DescribedPredicate<JavaMethod>("be within an active @Transactional boundary") {
             @Override
-            public boolean test(T item) {
-                return item.isMetaAnnotatedWith("org.springframework.transaction.annotation.Transactional")
-                        || item.isMetaAnnotatedWith("jakarta.transaction.Transactional")
-                        || item.isMetaAnnotatedWith("javax.transaction.Transactional");
+            public boolean test(JavaMethod method) {
+                Boolean methodState = resolveTransactionalState(method);
+                if (methodState != null) {
+                    return methodState.booleanValue();
+                }
+                return Boolean.TRUE.equals(resolveTransactionalState(method.getOwner()));
             }
         };
     }
 
+    private static Boolean resolveTransactionalState(HasAnnotations<?> item) {
+        Boolean springState = readTxAnnotationState(item, SPRING_TX, "propagation");
+        if (springState != null) {
+            return springState;
+        }
+        Boolean jakartaState = readTxAnnotationState(item, JAKARTA_TX, "value");
+        if (jakartaState != null) {
+            return jakartaState;
+        }
+        Boolean javaxState = readTxAnnotationState(item, JAVAX_TX, "value");
+        if (javaxState != null) {
+            return javaxState;
+        }
+        if (item.isMetaAnnotatedWith(SPRING_TX) || item.isMetaAnnotatedWith(JAKARTA_TX)
+                || item.isMetaAnnotatedWith(JAVAX_TX)) {
+            return Boolean.TRUE;
+        }
+        return null;
+    }
+
+    private static Boolean readTxAnnotationState(HasAnnotations<?> item, String annType, String attrName) {
+        Optional<? extends JavaAnnotation<?>> ann = item.tryGetAnnotationOfType(annType);
+        if (!ann.isPresent()) {
+            return null;
+        }
+        Optional<Object> prop = ann.get().get(attrName);
+        if (prop.isPresent() && prop.get() instanceof JavaEnumConstant) {
+            String mode = ((JavaEnumConstant) prop.get()).name();
+            if ("NOT_SUPPORTED".equals(mode) || "NEVER".equals(mode)) {
+                return Boolean.FALSE;
+            }
+        }
+        return Boolean.TRUE;
+    }
+
     /**
      * Performs a bounded {@value #MAX_REMOTE_CALL_DEPTH}-hop BFS concrete call-chain traversal from each
-     * {@code @Transactional} method (catches same-class private helpers and concrete helper/gateway classes;
-     * interface-dispatched calls remain a static-bytecode boundary).
+     * {@code @Transactional} method (catches same-class private helpers and concrete helper/gateway classes).
+     * Static-bytecode boundaries: {@code invokedynamic} (lambdas/method references), programmatic
+     * {@code TransactionTemplate}, and interface-dispatched calls are not traversed.
      */
     private static ArchCondition<JavaMethod> notCallRemoteClients() {
         return new ArchCondition<JavaMethod>("not call remote HTTP/RPC clients within bounded call chain") {
@@ -168,12 +213,16 @@ public class ArchitectureGuardrailTest {
     private static boolean isRemoteClientCall(JavaMethodCall call) {
         JavaClass target = call.getTargetOwner();
         if (target.isMetaAnnotatedWith("org.springframework.cloud.openfeign.FeignClient")
-                || target.isMetaAnnotatedWith("org.springframework.web.service.annotation.HttpExchange")
+                || isHttpExchangeAnnotated(target)
                 || target.isAssignableTo("java.net.http.HttpClient")
                 || target.getName().endsWith("RestTemplate")
                 || target.getName().endsWith("RestClient")
                 || target.getName().endsWith("WebClient")
                 || target.getSimpleName().endsWith("BlockingStub")) {
+            return true;
+        }
+        Optional<JavaMethod> resolvedTarget = call.getTarget().resolveMember();
+        if (resolvedTarget.isPresent() && isHttpExchangeAnnotated(resolvedTarget.get())) {
             return true;
         }
         for (JavaField field : call.getOriginOwner().getAllFields()) {
@@ -184,6 +233,15 @@ public class ArchitectureGuardrailTest {
             }
         }
         return false;
+    }
+
+    private static boolean isHttpExchangeAnnotated(HasAnnotations<?> item) {
+        return item.isMetaAnnotatedWith("org.springframework.web.service.annotation.HttpExchange")
+                || item.isMetaAnnotatedWith("org.springframework.web.service.annotation.GetExchange")
+                || item.isMetaAnnotatedWith("org.springframework.web.service.annotation.PostExchange")
+                || item.isMetaAnnotatedWith("org.springframework.web.service.annotation.PutExchange")
+                || item.isMetaAnnotatedWith("org.springframework.web.service.annotation.DeleteExchange")
+                || item.isMetaAnnotatedWith("org.springframework.web.service.annotation.PatchExchange");
     }
 
     private static ArchCondition<JavaClass> exposePersistenceEntitiesInApiMethods() {
@@ -224,7 +282,8 @@ public class ArchitectureGuardrailTest {
                 }
                 String simple = candidate.getSimpleName();
                 return (simple.endsWith("DO") || simple.endsWith("PO"))
-                        && resideInAnyPackage("..entity..", "..po..", "..model..", "..domain..")
+                        && resideInAnyPackage(
+                                "..entity..", "..po..", "..model..", "..domain..", "..persistence..")
                                 .test(candidate);
             }
         };

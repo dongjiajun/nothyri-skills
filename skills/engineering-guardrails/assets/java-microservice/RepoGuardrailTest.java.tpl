@@ -3,17 +3,27 @@ package {{ROOT_PACKAGE}}.guardrails;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -33,6 +43,8 @@ import org.junit.jupiter.api.Test;
  * [engineering-guardrails] JUnit-native repository guardrails (JDK 8+ & JUnit 5, zero extra dependencies).
  * Verifies engineering-index.md links/golden-paths/counters, scans multi-module config files for plaintext
  * secrets without printing values, and enforces Flyway migration SHA-256 immutability (LF-normalized).
+ *
+ * @guardrails-version 2.0
  */
 public class RepoGuardrailTest {
 
@@ -53,14 +65,22 @@ public class RepoGuardrailTest {
             "(?i)^[a-z0-9_.-]*(password|passwd|secret|token|api[-_]?key|access[-_]?key|"
             + "private[-_]?key|secret[-_]?key|signing[-_]?key|encrypt(?:ion)?[-_]?key|master[-_]?key)$");
     private static final Pattern NON_SECRET_KEY_RE = Pattern.compile(
-            "(?i)(?:^(?:enable|disable|allow|require|use|has|is|max|min|expire|ttl|timeout|header|cookie|"
-            + "param|query|field|column|claim|prefix|suffix|type|alg|algorithm|format|mode|strategy|"
-            + "encoder|provider|issuer|subject|audience|name|path|file|location|url|uri|endpoint)[-_]"
-            + "|[-_](?:header|cookie|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|"
-            + "millis|ms|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|provider|"
-            + "name|path|file|location|uri|url|endpoint|enabled|disabled|required|length|size|count)$)");
+            "(?:^(?i:enable|disable|allow|require|use|has|is|max|min|expire|ttl|timeout|header|"
+            + "param|query|field|claim|prefix|suffix|type|alg|algorithm|format|mode|strategy|"
+            + "encoder|issuer|subject|audience|name|path|file|location|url|uri|endpoint)"
+            + "(?:[-_]|(?=[A-Z]))"
+            + "|(?:[-_]|(?<=[a-z0-9])(?=[A-Z]))"
+            + "(?i:header|cookie|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|"
+            + "millis|ms|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|"
+            + "provider|name|path|file|location|uri|url|endpoint|enabled|disabled|required|"
+            + "length|size|count)$)");
     private static final Pattern URL_CRED_RE = Pattern.compile("://[^/\\s:@]*:([^/\\s@]+)@");
-    private static final Pattern NUMBER_OR_DURATION_RE = Pattern.compile("^\\d+(?:\\.\\d+)?[smhdSMHD]?$");
+    private static final Pattern JDBC_QUERY_CRED_RE =
+            Pattern.compile("(?i)[?&](?:password|passwd|pwd)=([^&\\s\"']+)");
+    private static final Pattern MAVEN_PLACEHOLDER_RE = Pattern.compile("^@[A-Za-z0-9_.-]+@$");
+    private static final Pattern YAML_BLOCK_SCALAR_RE =
+            Pattern.compile("^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)$");
+    private static final Pattern FENCE_OPEN_RE = Pattern.compile("^(`{3,}|~{3,})(.*)$");
     private static final Pattern FLYWAY_VER_RE = Pattern.compile("^V([0-9]+(?:[._][0-9]+)*)__.+\\.sql$");
     private static final Pattern DESTRUCTIVE_DDL_RE =
             Pattern.compile("(?i)\\b(drop\\s+table|truncate\\s+(?:table\\s+)?)\\b");
@@ -68,18 +88,33 @@ public class RepoGuardrailTest {
     @Test
     void engineeringIndexMustStayValid() throws IOException {
         Path repoRoot = findRepoRoot();
-        Path indexFile = resolveIndexFile(repoRoot);
-        if (indexFile == null) {
-            fail("Expected engineering-index.md in docs/ai-context/, src/test/resources/, or scripts/guardrails/");
-            return;
-        }
         Path realRoot = repoRoot.toRealPath();
-        if (!isWithinRoot(indexFile, repoRoot) || !isWithinRoot(indexFile.toRealPath(), realRoot)) {
-            fail("Engineering index file escapes repository root: " + indexFile);
-            return;
+        Path indexFile = resolveIndexFile(repoRoot);
+        List<String> lines;
+        Path baseDir;
+        if (indexFile != null) {
+            if (Files.isSymbolicLink(indexFile) || !isWithinRoot(indexFile, repoRoot)
+                    || !isWithinRoot(indexFile.toRealPath(), realRoot)) {
+                fail("Engineering index file escapes repository root: " + indexFile);
+                return;
+            }
+            try (InputStream in = Files.newInputStream(indexFile)) {
+                lines = readLinesTolerant(in);
+            }
+            baseDir = indexFile.getParent() != null ? indexFile.getParent() : repoRoot;
+        } else {
+            try (InputStream in = RepoGuardrailTest.class.getClassLoader()
+                    .getResourceAsStream("engineering-index.md")) {
+                if (in == null) {
+                    fail("Expected engineering-index.md in docs/ai-context/, src/test/resources/, "
+                            + "scripts/guardrails/, or classpath");
+                    return;
+                }
+                lines = readLinesTolerant(in);
+            }
+            baseDir = resolveClasspathBaseDir(repoRoot, realRoot);
         }
 
-        List<String> lines = Files.readAllLines(indexFile, StandardCharsets.UTF_8);
         List<String> violations = new ArrayList<>();
         if (lines.size() > MAX_INDEX_LINES) {
             violations.add("line-budget: engineering-index.md has " + lines.size()
@@ -96,7 +131,7 @@ public class RepoGuardrailTest {
             String rawLine = lines.get(i);
             String trimmed = rawLine.trim();
             if (fenceChar == null) {
-                Matcher fm = Pattern.compile("^(`{3,}|~{3,})(.*)$").matcher(trimmed);
+                Matcher fm = FENCE_OPEN_RE.matcher(trimmed);
                 if (fm.matches()) {
                     String marker = fm.group(1);
                     if (!(marker.charAt(0) == '`' && fm.group(2).contains(marker))) {
@@ -127,7 +162,7 @@ public class RepoGuardrailTest {
                     continue;
                 }
                 checkedCount++;
-                if (!isValidTarget(repoRoot, realRoot, indexFile.getParent().resolve(target), false)) {
+                if (!isValidTarget(repoRoot, realRoot, baseDir.resolve(target), false)) {
                     violations.add("broken-link line " + ln + ": " + rawTarget.trim());
                 }
             }
@@ -155,21 +190,28 @@ public class RepoGuardrailTest {
     @Test
     void configFilesMustNotContainPlaintextSecrets() throws IOException {
         Path repoRoot = findRepoRoot();
-        List<Path> resourceDirs = discoverResourceDirs(repoRoot, false);
+        Path realRoot = repoRoot.toRealPath();
+        List<Path> resourceDirs = discoverResourceDirs(repoRoot, realRoot, false);
         if (resourceDirs.isEmpty()) {
             return;
         }
-        Set<String> allowlist = loadAllowlist(resolveTestResource(repoRoot, "guardrails-config-allowlist.txt"));
+        Set<String> allowlist = loadAllowlist(
+                resolveTestResource(repoRoot, realRoot, "guardrails-config-allowlist.txt"));
         List<String> findings = new ArrayList<>();
         for (Path resourcesDir : resourceDirs) {
             List<Path> configs;
             try (Stream<Path> walk = Files.walk(resourcesDir)) {
-                configs = walk.filter(Files::isRegularFile)
-                        .filter(p -> isConfigFileName(p.getFileName().toString()))
+                configs = walk.filter(p -> !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                        .filter(p -> p.getFileName() != null && isConfigFileName(p.getFileName().toString()))
                         .sorted()
                         .collect(Collectors.toList());
             }
             for (Path cfg : configs) {
+                if (Files.isSymbolicLink(cfg) || !Files.isRegularFile(cfg)
+                        || !isWithinRoot(cfg.toRealPath(), realRoot)) {
+                    fail("Symlinked or out-of-root config file is not allowed: " + cfg);
+                    return;
+                }
                 scanConfigFile(repoRoot, cfg, allowlist, findings);
             }
         }
@@ -178,42 +220,55 @@ public class RepoGuardrailTest {
     }
 
     @Test
-    void flywayMigrationsMustStayImmutable() throws Exception {
+    void flywayMigrationsMustStayImmutable() throws IOException, NoSuchAlgorithmException {
         Path repoRoot = findRepoRoot();
-        List<Path> migrationDirs = discoverResourceDirs(repoRoot, true);
+        Path realRoot = repoRoot.toRealPath();
+        List<Path> migrationDirs = discoverResourceDirs(repoRoot, realRoot, true);
         if (migrationDirs.isEmpty()) {
             return;
         }
         Map<String, String> manifest = loadChecksums(
-                resolveTestResource(repoRoot, "guardrails-migration-checksums.txt"));
+                resolveTestResource(repoRoot, realRoot, "guardrails-migration-checksums.txt"));
         Set<String> matchedManifestKeys = new HashSet<>();
         for (Path migrationDir : migrationDirs) {
-            Set<String> seenVersions = new HashSet<>();
+            Map<Path, Set<String>> seenVersionsByDir = new HashMap<>();
             List<Path> files;
             try (Stream<Path> stream = Files.walk(migrationDir)) {
-                files = stream.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
+                files = stream.filter(p -> !Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                        .filter(p -> p.getFileName() != null && p.getFileName().toString().endsWith(".sql"))
+                        .sorted()
+                        .collect(Collectors.toList());
             }
             for (Path sqlFile : files) {
-                String name = sqlFile.getFileName().toString();
-                if (!name.endsWith(".sql")) {
-                    continue;
+                if (Files.isSymbolicLink(sqlFile) || !Files.isRegularFile(sqlFile)
+                        || !isWithinRoot(sqlFile.toRealPath(), realRoot)) {
+                    fail("Symlinked or out-of-root migration file is not allowed: " + sqlFile);
+                    return;
                 }
+                String name = sqlFile.getFileName().toString();
                 Matcher vm = FLYWAY_VER_RE.matcher(name);
                 if (vm.matches()) {
-                    String ver = vm.group(1).replace('_', '.');
-                    assertTrue(seenVersions.add(ver), "Duplicate Flyway migration version: " + ver + " (" + name + ")");
+                    Path parentDir = sqlFile.getParent() != null
+                            ? sqlFile.getParent().toAbsolutePath().normalize() : migrationDir;
+                    Set<String> seenVersions = seenVersionsByDir.computeIfAbsent(parentDir, k -> new HashSet<>());
+                    String ver = normalizeFlywayVersion(vm.group(1));
+                    assertTrue(seenVersions.add(ver),
+                            "Duplicate Flyway migration version: " + ver + " (" + name + ")");
                 }
                 String relRepo = normalize(repoRoot.relativize(sqlFile.toAbsolutePath().normalize()).toString());
                 String relMig = normalize(migrationDir.relativize(sqlFile).toString());
                 String manifestKey = manifest.containsKey(relRepo) ? relRepo
                         : (manifest.containsKey(relMig) ? relMig : null);
+                if (name.startsWith("R__") && manifestKey == null) {
+                    continue;
+                }
                 String sha = sha256HexNormalized(sqlFile);
                 if (manifestKey != null) {
                     matchedManifestKeys.add(manifestKey);
                     assertTrue(manifest.get(manifestKey).equals(sha),
                             "Archived Flyway migration modified: " + manifestKey + " (create a new migration)");
                 } else {
-                    String rawSql = new String(Files.readAllBytes(sqlFile), StandardCharsets.UTF_8);
+                    String rawSql = readStringTolerant(sqlFile);
                     if (!rawSql.contains("-- guardrail-allow: destructive-ddl")
                             && DESTRUCTIVE_DDL_RE.matcher(stripSqlComments(rawSql)).find()) {
                         fail("Unapproved DROP TABLE / TRUNCATE in new migration " + relRepo
@@ -231,19 +286,23 @@ public class RepoGuardrailTest {
     private static void scanConfigFile(Path repoRoot, Path cfg, Set<String> allowlist, List<String> findings)
             throws IOException {
         String rel = normalize(repoRoot.relativize(cfg.toAbsolutePath().normalize()).toString());
-        List<String> lines = Files.readAllLines(cfg, StandardCharsets.UTF_8);
+        List<String> lines;
+        try (InputStream in = Files.newInputStream(cfg)) {
+            lines = readLinesTolerant(in);
+        }
         boolean isProperties = cfg.getFileName().toString().endsWith(".properties");
         List<int[]> indentStack = new ArrayList<>();
         List<String> keyStack = new ArrayList<>();
+        int blockScalarIndent = -1;
 
         for (int i = 0; i < lines.size(); i++) {
             int ln = i + 1;
             String raw = lines.get(i);
             String trimmed = raw.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("---")) {
-                continue;
-            }
             if (isProperties) {
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
+                    continue;
+                }
                 int sep = findPropertiesSep(trimmed);
                 if (sep <= 0) {
                     scanUrlCreds(rel, ln, trimmed, trimmed, allowlist, findings);
@@ -255,13 +314,59 @@ public class RepoGuardrailTest {
                 continue;
             }
 
-            int indent = countLeadingSpaces(raw);
-            String work = raw.substring(indent);
-            if (work.startsWith("- ") || "-".equals(work)) {
-                indent += work.length() > 1 ? 2 : 1;
-                work = work.length() > 1 ? work.substring(2).trim() : "";
-                while (indent < raw.length() && raw.charAt(indent) == ' ') {
-                    indent++;
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int leadPos = 0;
+            int leadIndent = 0;
+            while (leadPos < raw.length()) {
+                char c = raw.charAt(leadPos);
+                if (c == ' ') {
+                    leadIndent++;
+                    leadPos++;
+                } else if (c == '\t') {
+                    leadIndent += 2;
+                    leadPos++;
+                } else {
+                    break;
+                }
+            }
+            boolean isDocMarker = isYamlDocMarker(trimmed);
+            if (blockScalarIndent >= 0) {
+                if (isDocMarker && leadIndent == 0) {
+                    blockScalarIndent = -1;
+                    indentStack.clear();
+                    keyStack.clear();
+                    continue;
+                }
+                if (leadIndent > blockScalarIndent) {
+                    continue;
+                }
+                blockScalarIndent = -1;
+            }
+            if (isDocMarker) {
+                indentStack.clear();
+                keyStack.clear();
+                continue;
+            }
+            if (trimmed.startsWith("#")) {
+                continue;
+            }
+
+            int indent = leadIndent;
+            int pos = leadPos;
+            String work = raw.substring(pos);
+            if ("-".equals(work) || (work.length() > 1 && work.charAt(0) == '-'
+                    && (work.charAt(1) == ' ' || work.charAt(1) == '\t'))) {
+                indent++;
+                pos++;
+                while (pos < raw.length() && (raw.charAt(pos) == ' ' || raw.charAt(pos) == '\t')) {
+                    indent += raw.charAt(pos) == '\t' ? 2 : 1;
+                    pos++;
+                }
+                work = raw.substring(pos).trim();
+                if (work.isEmpty() || work.startsWith("#")) {
+                    continue;
                 }
             }
             while (!indentStack.isEmpty() && indentStack.get(indentStack.size() - 1)[0] >= indent) {
@@ -283,12 +388,41 @@ public class RepoGuardrailTest {
                 keyStack.add(key);
                 continue;
             }
-            if (rawVal.startsWith("{") && rawVal.endsWith("}")) {
-                scanYamlFlowMapping(rel, ln, fullKey, rawVal, allowlist, findings);
+            if (YAML_BLOCK_SCALAR_RE.matcher(rawVal).matches()) {
+                blockScalarIndent = leadIndent;
+                continue;
+            }
+            if ((rawVal.startsWith("{") && rawVal.endsWith("}"))
+                    || (rawVal.startsWith("[") && rawVal.endsWith("]"))) {
+                scanYamlFlowValue(rel, ln, fullKey, parentKey, rawVal, allowlist, findings);
                 continue;
             }
             checkConfigEntry(rel, ln, fullKey, parentKey, stripQuotes(rawVal), allowlist, findings);
         }
+    }
+
+    private static boolean isYamlDocMarker(String trimmed) {
+        return "---".equals(trimmed) || trimmed.startsWith("--- ") || trimmed.startsWith("---\t")
+                || "...".equals(trimmed) || trimmed.startsWith("... ") || trimmed.startsWith("...\t");
+    }
+
+    private static void scanYamlFlowValue(String rel, int ln, String fullKey, String parentKey, String rawVal,
+            Set<String> allowlist, List<String> findings) {
+        if (allowlist.contains(rel + "|" + fullKey)) {
+            return;
+        }
+        if (rawVal.startsWith("{") && rawVal.endsWith("}")) {
+            scanYamlFlowMapping(rel, ln, fullKey, rawVal, allowlist, findings);
+            return;
+        }
+        if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
+            String inner = rawVal.substring(1, rawVal.length() - 1).trim();
+            for (String item : splitFlowEntries(inner)) {
+                scanYamlFlowValue(rel, ln, fullKey, parentKey, item, allowlist, findings);
+            }
+            return;
+        }
+        scanUrlCreds(rel, ln, fullKey, stripQuotes(rawVal), allowlist, findings);
     }
 
     private static void scanYamlFlowMapping(String rel, int ln, String fullKey, String flowVal,
@@ -307,8 +441,9 @@ public class RepoGuardrailTest {
             String subKey = stripQuotes(entry.substring(0, subSep).trim());
             String subRawVal = entry.substring(subSep + 1).trim();
             String subFullKey = fullKey + "." + subKey;
-            if (subRawVal.startsWith("{") && subRawVal.endsWith("}")) {
-                scanYamlFlowMapping(rel, ln, subFullKey, subRawVal, allowlist, findings);
+            if ((subRawVal.startsWith("{") && subRawVal.endsWith("}"))
+                    || (subRawVal.startsWith("[") && subRawVal.endsWith("]"))) {
+                scanYamlFlowValue(rel, ln, subFullKey, parentLeaf, subRawVal, allowlist, findings);
             } else {
                 checkConfigEntry(rel, ln, subFullKey, parentLeaf, stripQuotes(subRawVal), allowlist, findings);
             }
@@ -398,13 +533,20 @@ public class RepoGuardrailTest {
                 return;
             }
         }
+        Matcher qm = JDBC_QUERY_CRED_RE.matcher(val);
+        while (qm.find()) {
+            if (isPlaintextSecretValue(qm.group(1))) {
+                findings.add(rel + ":" + ln + " key=" + fullKey + " (url-credentials)");
+                return;
+            }
+        }
     }
 
     private static boolean isPlaintextSecretValue(String val) {
         String s = val.trim();
         if (s.isEmpty() || "null".equalsIgnoreCase(s) || "~".equals(s)
                 || "true".equalsIgnoreCase(s) || "false".equalsIgnoreCase(s)
-                || NUMBER_OR_DURATION_RE.matcher(s).matches()
+                || MAVEN_PLACEHOLDER_RE.matcher(s).matches()
                 || (s.startsWith("<") && s.endsWith(">"))
                 || (s.startsWith("ENC(") && s.endsWith(")"))
                 || s.startsWith("{cipher}")) {
@@ -456,7 +598,8 @@ public class RepoGuardrailTest {
         return !cleaned.isEmpty();
     }
 
-    private static List<Path> discoverResourceDirs(Path repoRoot, boolean migrationsOnly) throws IOException {
+    private static List<Path> discoverResourceDirs(Path repoRoot, Path realRoot, boolean migrationsOnly)
+            throws IOException {
         Path resourcesSuffix = Paths.get("src", "main", "resources");
         List<Path> migrationSuffixes = new ArrayList<>();
         if (migrationsOnly) {
@@ -474,7 +617,15 @@ public class RepoGuardrailTest {
                 if (Files.isSymbolicLink(dir)) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
-                if (!dir.equals(repoRoot) && IGNORED_DIRS.contains(dir.getFileName().toString())) {
+                try {
+                    if (!isWithinRoot(dir.toRealPath(), realRoot)) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                } catch (IOException ex) {
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
+                Path dirName = dir.getFileName();
+                if (!dir.equals(repoRoot) && dirName != null && IGNORED_DIRS.contains(dirName.toString())) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 Path norm = dir.toAbsolutePath().normalize();
@@ -630,7 +781,7 @@ public class RepoGuardrailTest {
         try {
             String decoded = new URI(s.replace(" ", "%20")).getPath();
             return decoded != null ? decoded : s;
-        } catch (Exception ex) {
+        } catch (URISyntaxException ex) {
             return s;
         }
     }
@@ -682,11 +833,35 @@ public class RepoGuardrailTest {
         return null;
     }
 
-    private static Path resolveTestResource(Path repoRoot, String name) {
+    private static Path resolveClasspathBaseDir(Path repoRoot, Path realRoot) {
+        URL url = RepoGuardrailTest.class.getClassLoader().getResource("engineering-index.md");
+        if (url != null && "file".equalsIgnoreCase(url.getProtocol())) {
+            try {
+                Path cpFile = Paths.get(url.toURI()).toAbsolutePath().normalize();
+                if (!Files.isSymbolicLink(cpFile) && isWithinRoot(cpFile, repoRoot)
+                        && isWithinRoot(cpFile.toRealPath(), realRoot) && cpFile.getParent() != null) {
+                    return cpFile.getParent();
+                }
+            } catch (URISyntaxException | InvalidPathException | IOException ex) {
+                return repoRoot;
+            }
+        }
+        return repoRoot;
+    }
+
+    private static InputStream resolveTestResource(Path repoRoot, Path realRoot, String name)
+            throws IOException {
         Path cwdFile = Paths.get("src", "test", "resources", name).toAbsolutePath().normalize();
-        return Files.isRegularFile(cwdFile)
-                ? cwdFile
-                : repoRoot.resolve("src").resolve("test").resolve("resources").resolve(name);
+        Path rootFile = repoRoot.resolve("src").resolve("test").resolve("resources").resolve(name);
+        Path chosen = Files.isRegularFile(cwdFile) ? cwdFile : (Files.isRegularFile(rootFile) ? rootFile : null);
+        if (chosen != null) {
+            if (Files.isSymbolicLink(chosen) || !isWithinRoot(chosen.toRealPath(), realRoot)) {
+                fail("Test resource escapes repository root: " + chosen);
+                return null;
+            }
+            return Files.newInputStream(chosen);
+        }
+        return RepoGuardrailTest.class.getClassLoader().getResourceAsStream(name);
     }
 
     private static int findPropertiesSep(String trimmed) {
@@ -703,7 +878,7 @@ public class RepoGuardrailTest {
         char quote = 0;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '\\') {
+            if (c == '\\' && quote == '"') {
                 i++;
                 continue;
             }
@@ -742,17 +917,69 @@ public class RepoGuardrailTest {
         return s;
     }
 
-    private static int countLeadingSpaces(String s) {
+    private static String stripSqlComments(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int n = sql.length();
         int i = 0;
-        while (i < s.length() && s.charAt(i) == ' ') {
-            i++;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                out.append(' ');
+                i++;
+                while (i < n) {
+                    if (sql.charAt(i) == '\'') {
+                        i++;
+                        if (i < n && sql.charAt(i) == '\'') {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i++;
+                    }
+                }
+            } else if (c == '"') {
+                out.append(' ');
+                i++;
+                while (i < n) {
+                    if (sql.charAt(i) == '"') {
+                        i++;
+                        if (i < n && sql.charAt(i) == '"') {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i++;
+                    }
+                }
+            } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                out.append(' ');
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                out.append(' ');
+                i += 2;
+                while (i + 1 < n && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
+                    i++;
+                }
+                i = (i + 1 < n) ? i + 2 : n;
+            } else {
+                out.append(c);
+                i++;
+            }
         }
-        return i;
+        return out.toString();
     }
 
-    private static String stripSqlComments(String sql) {
-        String noBlock = sql.replaceAll("(?s)/\\*.*?\\*/", " ");
-        return noBlock.replaceAll("(?m)--.*$", " ");
+    private static String normalizeFlywayVersion(String rawVer) {
+        String[] parts = rawVer.replace('_', '.').split("\\.");
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = parts[i].replaceFirst("^0+(?!$)", "");
+        }
+        return String.join(".", parts);
     }
 
     private static boolean isConfigFileName(String name) {
@@ -768,22 +995,47 @@ public class RepoGuardrailTest {
         return s;
     }
 
-    private static Set<String> loadAllowlist(Path path) throws IOException {
-        if (!Files.isRegularFile(path)) {
-            return Collections.emptySet();
+    private static List<String> readLinesTolerant(InputStream in) throws IOException {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)));
+        List<String> lines = new ArrayList<>();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            lines.add(line);
         }
-        return Files.readAllLines(path, StandardCharsets.UTF_8).stream()
-                .map(String::trim)
-                .filter(l -> !l.isEmpty() && !l.startsWith("#"))
-                .collect(Collectors.toSet());
+        return lines;
     }
 
-    private static Map<String, String> loadChecksums(Path path) throws IOException {
-        if (!Files.isRegularFile(path)) {
+    private static String readStringTolerant(Path file) throws IOException {
+        byte[] raw = Files.readAllBytes(file);
+        return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+                .decode(ByteBuffer.wrap(raw))
+                .toString();
+    }
+
+    private static Set<String> loadAllowlist(InputStream in) throws IOException {
+        if (in == null) {
+            return Collections.emptySet();
+        }
+        try (InputStream stream = in) {
+            return readLinesTolerant(stream).stream()
+                    .map(String::trim)
+                    .filter(l -> !l.isEmpty() && !l.startsWith("#"))
+                    .collect(Collectors.toSet());
+        }
+    }
+
+    private static Map<String, String> loadChecksums(InputStream in) throws IOException {
+        if (in == null) {
             return Collections.emptyMap();
         }
         Map<String, String> map = new HashMap<>();
-        List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+        List<String> lines;
+        try (InputStream stream = in) {
+            lines = readLinesTolerant(stream);
+        }
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i).trim();
             if (line.isEmpty() || line.startsWith("#")) {
@@ -793,7 +1045,7 @@ public class RepoGuardrailTest {
             if (eq <= 0) {
                 continue;
             }
-            String key = line.substring(0, eq).trim();
+            String key = normalize(line.substring(0, eq).trim());
             String val = line.substring(eq + 1).trim();
             if (map.containsKey(key)) {
                 fail("Duplicate Flyway checksum manifest entry at line " + (i + 1) + ": " + key);
@@ -803,11 +1055,22 @@ public class RepoGuardrailTest {
         return map;
     }
 
-    private static String sha256HexNormalized(Path file) throws Exception {
+    private static String sha256HexNormalized(Path file) throws IOException, NoSuchAlgorithmException {
         byte[] raw = Files.readAllBytes(file);
-        String text = new String(raw, StandardCharsets.UTF_8).replace("\r\n", "\n").replace("\r", "\n");
+        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length);
+        for (int i = 0; i < raw.length; i++) {
+            byte b = raw[i];
+            if (b == 0x0D) {
+                out.write(0x0A);
+                if (i + 1 < raw.length && raw[i + 1] == 0x0A) {
+                    i++;
+                }
+            } else {
+                out.write(b);
+            }
+        }
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+        byte[] digest = md.digest(out.toByteArray());
         StringBuilder sb = new StringBuilder();
         for (byte b : digest) {
             sb.append(String.format("%02x", b));

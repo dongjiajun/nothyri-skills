@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Zero-dependency config secret & migration integrity guardrail (`scripts/guardrails/checks/check_config_and_migrations.py`).
+"""@guardrails-version 2.0
+Zero-dependency config secret & migration integrity guardrail (`scripts/guardrails/checks/check_config_and_migrations.py`).
 
 Works both via `check_runner.py` and directly (`python checks/check_config_and_migrations.py`).
 """
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import tokenize
 from pathlib import Path
-from typing import Dict, List, Optional, Pattern, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 GUARDRAILS_DIR = Path(__file__).resolve().parent.parent
 if str(GUARDRAILS_DIR) not in sys.path:
@@ -32,10 +33,10 @@ from check_runner import (  # noqa: E402
 )
 
 UNIT_NAME = "check_config_and_migrations"
-MAX_ENV_DISCOVERY_DEPTH = 3
+MAX_ENV_DISCOVERY_DEPTH = 4
 CONFIG_EXTS = {".yml", ".yaml", ".toml", ".ini", ".cfg"}
 CONFIG_DIR_NAMES = {"config", "settings", "configs"}
-TEST_DIR_NAMES = {"tests", "test"}
+TEST_DIR_NAMES = {"tests", "test", "__tests__"}
 
 EXAMPLE_SUFFIX_RE = re.compile(r"\.(?:example|sample|template)$", re.IGNORECASE)
 CONFIG_EXAMPLE_RE = re.compile(r"\.(?:example|sample|template)(?:\.[a-z0-9]+)?$", re.IGNORECASE)
@@ -47,49 +48,76 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 NON_SECRET_PREFIX_RE = re.compile(
-    r"^(?:enable|disable|allow|require|use|has|is|max|min|expire|ttl|timeout|header|cookie|param|query"
-    r"|field|column|claim|prefix|suffix|type|alg|algorithm|format|mode|strategy|encoder|provider"
-    r"|issuer|subject|audience|name|path|file|location|url|uri|endpoint)[-_]",
+    r"^(?:max|min|expire|ttl|timeout|header|param|query|field|claim|prefix|suffix|type|alg|algorithm"
+    r"|format|mode|strategy|encoder|issuer|subject|audience|name|path|file|location|url|uri|endpoint)[-_]",
+    re.IGNORECASE,
+)
+NON_SECRET_BOOL_PREFIX_RE = re.compile(
+    r"(?:^|[-_])(?:allow|enable|disable|require|use|has|is)[-_]",
     re.IGNORECASE,
 )
 NON_SECRET_SUFFIX_RE = re.compile(
-    r"[-_](?:header|cookie|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|millis|ms"
-    r"|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|provider|issuer|subject"
-    r"|audience|name|path|file|location|uri|url|endpoint|enabled|disabled|required|length|size|count)$",
+    r"[-_](?:header|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|millis|ms"
+    r"|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|issuer|subject"
+    r"|audience|name|path|file|location|url|uri|endpoint|enabled|disabled|required|length|size|count)$",
     re.IGNORECASE,
 )
 URL_CRED_RE = re.compile(r"://[^/\s:@\"']*:([^/\s@\"']+)@")
-NUMBER_OR_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$", re.IGNORECASE)
 PLACEHOLDER_WORD_RE = re.compile(r"^(?:changeme|change_me|your_.*|placeholder|example)$", re.IGNORECASE)
 INI_INTERP_RE = re.compile(r"^%\([^)]+\)[sdfr]$")
+BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]\d*|\d+[+-]?)?$")
 
 DJANGO_MIG_RE = re.compile(r"^(\d{4})_.+\.py$")
-ALEMBIC_DESTRUCTIVE_RE = re.compile(r"(?:\bop\.drop_table\b|\bdrop\s+table\b|\btruncate\b)", re.IGNORECASE)
-DJANGO_DESTRUCTIVE_RE = re.compile(r"(?:\bmigrations\.DeleteModel\b|\bdrop\s+table\b|\btruncate\b)", re.IGNORECASE)
+DJANGO_SQUASHED_RE = re.compile(r"^\d{4}_squashed_\d{4}_")
+SQL_DESTRUCTIVE_RE = re.compile(r"(?:\bdrop\s+table\b|\btruncate\b)", re.IGNORECASE)
+SQL_EXEC_CALL_NAMES = {"execute", "exec_driver_sql", "executemany", "executescript", "RunSQL", "text"}
 ALLOW_DESTRUCTIVE_RE = re.compile(r"#\s*guardrail-allow:\s*destructive-ddl\b")
+
+
+def filter_git_ignored_untracked(security_root: Path, rel_paths: Sequence[str]) -> Set[str]:
+    """Return subset of rel_paths that are both untracked and gitignored, using at most 2 git calls."""
+    if not rel_paths or not (security_root / ".git").exists():
+        return set()
+    git_rels = sorted({normalize_path(p) for p in rel_paths})
+    try:
+        ls = subprocess.run(
+            ["git", "-C", str(security_root), "ls-files", "-z", "--", *git_rels],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if ls.returncode != 0:
+            return set()
+        tracked = {
+            normalize_path(p)
+            for p in ls.stdout.decode("utf-8", errors="replace").split("\0")
+            if p
+        }
+        untracked = [p for p in git_rels if p not in tracked]
+        if not untracked:
+            return set()
+        ci = subprocess.run(
+            ["git", "-C", str(security_root), "check-ignore", "--stdin", "-z"],
+            input=("\0".join(untracked) + "\0").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if ci.returncode != 0:
+            return set()
+        return {
+            normalize_path(p)
+            for p in ci.stdout.decode("utf-8", errors="replace").split("\0")
+            if p
+        }
+    except (OSError, subprocess.SubprocessError):
+        return set()
 
 
 def is_git_ignored_untracked(security_root: Path, rel_path: str) -> bool:
     """Return True only when .git exists and rel_path is both untracked and gitignored."""
-    if not (security_root / ".git").exists():
-        return False
-    git_rel = normalize_path(rel_path)
-    try:
-        ls = subprocess.run(
-            ["git", "-C", str(security_root), "ls-files", "--error-unmatch", "--", git_rel],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if ls.returncode == 0:
-            return False
-        ci = subprocess.run(
-            ["git", "-C", str(security_root), "check-ignore", "-q", "--", git_rel],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return ci.returncode == 0
-    except OSError:
-        return False
+    norm = normalize_path(rel_path)
+    return norm in filter_git_ignored_untracked(security_root, [norm])
 
 
 def _is_safe_file(path: Path, real_root: Path) -> bool:
@@ -147,8 +175,8 @@ def _find_unquoted_sep(text: str, seps: str) -> int:
             quote = ch
         elif ch in seps:
             if ch == ":" and i + 1 < len(text) and not text[i + 1].isspace():
-                # In YAML, `key: value` or `key:` requires whitespace or end-of-line after ':'
-                if seps == ":":
+                # Require whitespace or end-of-line after ':' so URLs like https://... do not split
+                if seps == ":" or text[i : i + 3] == "://":
                     i += 1
                     continue
             return i
@@ -159,12 +187,20 @@ def _find_unquoted_sep(text: str, seps: str) -> int:
 def is_plaintext_secret_value(raw_val: str) -> bool:
     """Return True if raw_val looks like a hardcoded credential rather than a placeholder or metadata."""
     s = _strip_quotes(raw_val)
-    if not s or s.lower() in {"null", "~", "true", "false", "none"}:
+    if not s or s.lower() in {"null", "~", "true", "false", "none", "yes", "no"}:
         return False
-    if NUMBER_OR_DURATION_RE.match(s) or PLACEHOLDER_WORD_RE.match(s) or INI_INTERP_RE.match(s):
+    if PLACEHOLDER_WORD_RE.match(s) or INI_INTERP_RE.match(s):
         return False
     if (s.startswith("<") and s.endswith(">")) or (s.startswith("ENC(") and s.endswith(")")) or s.startswith("{cipher}"):
         return False
+    if re.match(r"^!env(?:\s+|$)", s, re.IGNORECASE):
+        return False
+    if "{{" in s and "}}" in s:
+        stripped_tpl = re.sub(r"\{\{[\s\S]*?\}\}", "", s)
+        cleaned_tpl = re.sub(r"\b(?:Bearer|Basic|Token)\b", "", stripped_tpl, flags=re.IGNORECASE)
+        cleaned_tpl = re.sub(r"[\s:_./,-]+", "", cleaned_tpl)
+        if not cleaned_tpl:
+            return False
     if "${" not in s:
         return True
 
@@ -197,9 +233,20 @@ def is_plaintext_secret_value(raw_val: str) -> bool:
         if depth != 0:
             return True
         if colon_idx != -1:
-            fallback = _strip_quotes(s[colon_idx + 1 : pos])
-            if is_plaintext_secret_value(fallback):
-                return True
+            after_colon = s[colon_idx + 1 : pos]
+            if not after_colon.startswith("?"):
+                if after_colon[:1] in ("-", "+", "="):
+                    after_colon = after_colon[1:]
+                fallback = _strip_quotes(after_colon)
+                if is_plaintext_secret_value(fallback):
+                    return True
+        else:
+            inner = s[start + 2 : pos]
+            dm = re.match(r"^[A-Za-z_][A-Za-z0-9_]*([-+=?])([\s\S]*)$", inner)
+            if dm and dm.group(1) != "?":
+                fallback = _strip_quotes(dm.group(2))
+                if is_plaintext_secret_value(fallback):
+                    return True
         idx = pos + 1
 
     cleaned = re.sub(r"\b(?:Bearer|Basic|Token)\b", "", "".join(literal_parts), flags=re.IGNORECASE)
@@ -207,8 +254,15 @@ def is_plaintext_secret_value(raw_val: str) -> bool:
     return bool(cleaned)
 
 
+_is_plaintext_secret_value = is_plaintext_secret_value
+
+
 def _is_non_secret_key(leaf: str) -> bool:
-    return bool(NON_SECRET_PREFIX_RE.search(leaf) or NON_SECRET_SUFFIX_RE.search(leaf))
+    return bool(
+        NON_SECRET_PREFIX_RE.search(leaf)
+        or NON_SECRET_BOOL_PREFIX_RE.search(leaf)
+        or NON_SECRET_SUFFIX_RE.search(leaf)
+    )
 
 
 def _scan_url_creds(rel: str, ln: int, full_key: str, val: str, violations: List[Violation]) -> None:
@@ -267,7 +321,12 @@ def _check_config_entry(
     flow_sep: str = ":",
 ) -> None:
     stripped = val.strip()
-    if stripped.startswith("{") and stripped.endswith("}") and not stripped.startswith("{cipher}"):
+    if (
+        stripped.startswith("{")
+        and stripped.endswith("}")
+        and not stripped.startswith("{cipher}")
+        and not (stripped.startswith("{{") and stripped.endswith("}}"))
+    ):
         inner = stripped[1:-1].strip()
         if inner:
             for item in _split_flow_entries(inner):
@@ -293,7 +352,7 @@ def _check_config_entry(
                     "config-plaintext-secret",
                     rel,
                     ln,
-                    f"config-secret:{full_key}",
+                    f"config-key:{full_key}",
                     f"Hardcoded value for sensitive key '{full_key}'",
                     f"Remove plaintext value for '{full_key}' and inject via runtime environment",
                 )
@@ -317,29 +376,68 @@ def _scan_env_file(file_path: Path, rel: str, violations: List[Violation]) -> No
 def _scan_yaml_file(file_path: Path, rel: str, violations: List[Violation]) -> None:
     lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     stack: List[Tuple[int, str]] = []
+    in_block_scalar = False
+    block_base_indent = 0
     for ln, raw in enumerate(lines, start=1):
+        if in_block_scalar:
+            if not raw.strip():
+                continue
+            raw_indent = len(raw) - len(raw.lstrip(" "))
+            if raw_indent > block_base_indent:
+                continue
+            in_block_scalar = False
+
         trimmed = raw.strip()
-        if not trimmed or trimmed.startswith("#") or trimmed.startswith("---"):
+        if not trimmed or trimmed.startswith("#"):
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
+        if trimmed == "---" or trimmed.startswith("--- "):
+            stack.clear()
+            continue
+
+        line_indent = len(raw) - len(raw.lstrip(" "))
+        indent = line_indent
         work = raw[indent:]
+        is_list_item = False
         if work.startswith("- ") or work == "-":
+            is_list_item = True
             indent += 2 if len(work) > 1 else 1
             work = work[2:].lstrip() if len(work) > 1 else ""
             while indent < len(raw) and raw[indent] == " ":
                 indent += 1
         while stack and stack[-1][0] >= indent:
             stack.pop()
+        if not work or work.startswith("#"):
+            continue
+
         sep = _find_unquoted_sep(work, ":")
         if sep <= 0:
             parent = ".".join(k for _, k in stack) if stack else "<item>"
-            _scan_url_creds(rel, ln, parent, _strip_inline_comment(work), violations)
+            parent_key = stack[-1][1] if stack else ""
+            item_cleaned = _strip_inline_comment(work).strip()
+            if is_list_item:
+                item_unquoted = _strip_quotes(item_cleaned)
+                em = ENV_DECL_RE.match(item_unquoted)
+                if em:
+                    env_key = em.group(1)
+                    env_val = _strip_inline_comment(em.group(2))
+                    full_key = ".".join([*(k for _, k in stack), env_key]) if stack else env_key
+                    _check_config_entry(rel, ln, full_key, parent_key, _strip_quotes(env_val), violations, flow_sep=":")
+                    continue
+                if item_unquoted.startswith("{") and item_unquoted.endswith("}"):
+                    _check_config_entry(rel, ln, parent, parent_key, item_unquoted, violations, flow_sep=":")
+                    continue
+            _scan_url_creds(rel, ln, parent, item_cleaned, violations)
             continue
+
         key = _strip_quotes(work[:sep].strip())
         parent_key = stack[-1][1] if stack else ""
         full_key = ".".join([*(k for _, k in stack), key]) if stack else key
         val_raw = _strip_inline_comment(work[sep + 1 :]).strip()
-        if not val_raw or val_raw in {"|", ">", "|-", ">-"}:
+        if BLOCK_SCALAR_RE.match(val_raw):
+            in_block_scalar = True
+            block_base_indent = line_indent
+            continue
+        if not val_raw:
             stack.append((indent, key))
             continue
         val = _strip_quotes(val_raw)
@@ -394,7 +492,9 @@ def _scan_ini_file(file_path: Path, rel: str, violations: List[Violation]) -> No
         if cleaned.startswith("[") and cleaned.endswith("]"):
             section = cleaned[1:-1].strip()
             continue
-        sep = _find_unquoted_sep(cleaned, "=:")
+        sep = _find_unquoted_sep(cleaned, "=")
+        if sep <= 0:
+            sep = _find_unquoted_sep(cleaned, ":")
         if sep <= 0:
             _scan_url_creds(rel, ln, section or "<ini>", cleaned, violations)
             continue
@@ -410,9 +510,9 @@ def _discover_env_and_config_files(
     security_root: Path,
     real_root: Path,
 ) -> Tuple[List[Path], List[Path]]:
-    env_files: List[Path] = []
+    env_candidates: List[Tuple[Path, str]] = []
     config_files: List[Path] = []
-    seen_real: Set[Path] = set()
+    seen_real_cfg: Set[Path] = set()
 
     def walk_env(cur: Path, depth: int) -> None:
         if not _is_safe_dir(cur, real_root):
@@ -423,12 +523,13 @@ def _discover_env_and_config_files(
             if entry.is_file() and entry.name.startswith(".env") and not EXAMPLE_SUFFIX_RE.search(entry.name):
                 if _is_safe_file(entry, real_root):
                     rel = normalize_path(os.path.relpath(str(entry), str(security_root)))
-                    if not is_git_ignored_untracked(security_root, rel):
-                        real_f = entry.resolve()
-                        if real_f not in seen_real:
-                            seen_real.add(real_f)
-                            env_files.append(entry)
-            elif entry.is_dir() and depth < MAX_ENV_DISCOVERY_DEPTH and entry.name not in DEFAULT_IGNORED_DIRS:
+                    env_candidates.append((entry, rel))
+            elif (
+                entry.is_dir()
+                and depth < MAX_ENV_DISCOVERY_DEPTH
+                and entry.name not in DEFAULT_IGNORED_DIRS
+                and entry.name not in TEST_DIR_NAMES
+            ):
                 walk_env(entry, depth + 1)
 
     def walk_config_tree(cur: Path) -> None:
@@ -447,8 +548,8 @@ def _discover_env_and_config_files(
                 and _is_safe_file(entry, real_root)
             ):
                 real_f = entry.resolve()
-                if real_f not in seen_real:
-                    seen_real.add(real_f)
+                if real_f not in seen_real_cfg:
+                    seen_real_cfg.add(real_f)
                     config_files.append(entry)
 
     def discover_config_roots(cur: Path, depth: int) -> None:
@@ -464,8 +565,8 @@ def _discover_env_and_config_files(
                     and _is_safe_file(entry, real_root)
                 ):
                     real_f = entry.resolve()
-                    if real_f not in seen_real:
-                        seen_real.add(real_f)
+                    if real_f not in seen_real_cfg:
+                        seen_real_cfg.add(real_f)
                         config_files.append(entry)
             elif entry.is_dir():
                 if entry.name in DEFAULT_IGNORED_DIRS or entry.name in TEST_DIR_NAMES:
@@ -476,6 +577,17 @@ def _discover_env_and_config_files(
                     discover_config_roots(entry, depth + 1)
 
     walk_env(project_root, 0)
+    ignored_env = filter_git_ignored_untracked(security_root, [rel for _, rel in env_candidates])
+    env_files: List[Path] = []
+    seen_real_env: Set[Path] = set()
+    for entry, rel in env_candidates:
+        if rel in ignored_env:
+            continue
+        real_f = entry.resolve()
+        if real_f not in seen_real_env:
+            seen_real_env.add(real_f)
+            env_files.append(entry)
+
     discover_config_roots(project_root, 0)
     return sorted(env_files), sorted(config_files)
 
@@ -498,21 +610,6 @@ def _load_migration_manifest(manifest_path: Path) -> Dict[str, str]:
     return manifest
 
 
-def _strip_python_comments_lines(raw_text: str) -> List[Tuple[int, str]]:
-    comment_col: Dict[int, int] = {}
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(raw_text).readline):
-            if tok.type == tokenize.COMMENT and tok.start[0] not in comment_col:
-                comment_col[tok.start[0]] = tok.start[1]
-    except tokenize.TokenError:
-        pass
-    out: List[Tuple[int, str]] = []
-    for ln, line in enumerate(raw_text.splitlines(), start=1):
-        col = comment_col.get(ln)
-        out.append((ln, line[:col] if col is not None else line))
-    return out
-
-
 def _extract_str_or_seq(node: ast.AST) -> List[str]:
     if isinstance(node, ast.Constant):
         if node.value is None:
@@ -526,6 +623,44 @@ def _extract_str_or_seq(node: ast.AST) -> List[str]:
                 res.append(elt.value)
         return res
     return []
+
+
+def _extract_balanced_rhs(text: str, start_pos: int) -> str:
+    rest = text[start_pos:].lstrip()
+    if not rest:
+        return ""
+    if rest[0] in ("(", "["):
+        open_ch = rest[0]
+        close_ch = ")" if open_ch == "(" else "]"
+        depth = 0
+        quote = ""
+        i = 0
+        while i < len(rest):
+            ch = rest[i]
+            if quote:
+                if ch == "\\" and i + 1 < len(rest):
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "#":
+                nl = rest.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return rest[: i + 1]
+            i += 1
+        return rest
+    nl = rest.find("\n")
+    return rest if nl == -1 else rest[:nl]
 
 
 def _parse_alembic_revisions(raw_text: str) -> Tuple[Optional[str], List[str]]:
@@ -552,10 +687,121 @@ def _parse_alembic_revisions(raw_text: str) -> Tuple[Optional[str], List[str]]:
     except SyntaxError:
         rm = re.search(r"^\s*revision\s*(?::[^=]+)?=\s*['\"]([^'\"]+)['\"]", raw_text, re.MULTILINE)
         rev = rm.group(1) if rm else None
-        dm = re.search(r"^\s*down_revision\s*(?::[^=]+)?=\s*(.+)$", raw_text, re.MULTILINE)
+        dm = re.search(r"^\s*down_revision\s*(?::[^=]+)?=\s*", raw_text, re.MULTILINE)
         if dm:
-            down_revs = re.findall(r"['\"]([^'\"]+)['\"]", dm.group(1))
+            rhs = _extract_balanced_rhs(raw_text, dm.end())
+            down_revs = re.findall(r"['\"]([^'\"]+)['\"]", rhs)
         return rev, down_revs
+
+
+def _ast_call_name(func: ast.AST) -> Tuple[Optional[str], Optional[str]]:
+    if isinstance(func, ast.Attribute):
+        owner = func.value.id if isinstance(func.value, ast.Name) else None
+        return owner, func.attr
+    if isinstance(func, ast.Name):
+        return None, func.id
+    return None, None
+
+
+def _ast_extract_strings(node: ast.AST, str_vars: Dict[str, str]) -> List[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        joined = "".join(
+            p.value for p in node.values if isinstance(p, ast.Constant) and isinstance(p.value, str)
+        )
+        return [joined] if joined else []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = "".join(_ast_extract_strings(node.left, str_vars))
+        right = "".join(_ast_extract_strings(node.right, str_vars))
+        return [left + right] if (left or right) else []
+    if isinstance(node, ast.Name) and node.id in str_vars:
+        return [str_vars[node.id]]
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: List[str] = []
+        for elt in node.elts:
+            out.extend(_ast_extract_strings(elt, str_vars))
+        return out
+    return []
+
+
+def _find_destructive_ddl_tokens(raw_text: str, is_alembic: bool) -> Optional[int]:
+    try:
+        tokens = [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(raw_text).readline)
+            if tok.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING)
+        ]
+    except (tokenize.TokenError, IndentationError, TabError):
+        return None
+
+    sql_call_depths: List[int] = []
+    paren_depth = 0
+    for idx, tok in enumerate(tokens):
+        if tok.type == tokenize.OP and tok.string == "(":
+            prev = tokens[idx - 1] if idx > 0 else None
+            if prev is not None and prev.type == tokenize.NAME and prev.string in SQL_EXEC_CALL_NAMES:
+                sql_call_depths.append(paren_depth + 1)
+            paren_depth += 1
+        elif tok.type == tokenize.OP and tok.string == ")":
+            if sql_call_depths and sql_call_depths[-1] == paren_depth:
+                sql_call_depths.pop()
+            paren_depth = max(0, paren_depth - 1)
+        elif tok.type == tokenize.NAME:
+            if idx + 2 < len(tokens) and tokens[idx + 1].type == tokenize.OP and tokens[idx + 1].string == ".":
+                attr_tok = tokens[idx + 2]
+                if is_alembic and tok.string == "op" and attr_tok.type == tokenize.NAME and attr_tok.string == "drop_table":
+                    return tok.start[0]
+                if (
+                    not is_alembic
+                    and tok.string == "migrations"
+                    and attr_tok.type == tokenize.NAME
+                    and attr_tok.string == "DeleteModel"
+                ):
+                    return tok.start[0]
+        elif tok.type == tokenize.STRING and sql_call_depths:
+            try:
+                val = ast.literal_eval(tok.string)
+            except (SyntaxError, ValueError):
+                val = tok.string
+            if isinstance(val, str) and SQL_DESTRUCTIVE_RE.search(val):
+                return tok.start[0]
+    return None
+
+
+def _find_destructive_ddl_line(raw_text: str, is_alembic: bool) -> Optional[int]:
+    if ALLOW_DESTRUCTIVE_RE.search(raw_text):
+        return None
+    try:
+        tree = ast.parse(raw_text)
+    except SyntaxError:
+        return _find_destructive_ddl_tokens(raw_text, is_alembic)
+
+    str_vars: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            strs = _ast_extract_strings(node.value, str_vars)
+            if len(strs) == 1:
+                str_vars[node.targets[0].id] = strs[0]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            strs = _ast_extract_strings(node.value, str_vars)
+            if len(strs) == 1:
+                str_vars[node.target.id] = strs[0]
+
+    calls = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call)), key=lambda c: getattr(c, "lineno", 1))
+    for call in calls:
+        owner, attr = _ast_call_name(call.func)
+        if is_alembic and attr == "drop_table" and owner in ("op", None):
+            return call.lineno
+        if not is_alembic and attr == "DeleteModel" and owner in ("migrations", None):
+            return call.lineno
+        if attr in SQL_EXEC_CALL_NAMES:
+            arg_nodes: List[ast.AST] = list(call.args) + [kw.value for kw in call.keywords]
+            for arg in arg_nodes:
+                for sql_text in _ast_extract_strings(arg, str_vars):
+                    if SQL_DESTRUCTIVE_RE.search(sql_text):
+                        return call.lineno
+    return None
 
 
 def _discover_migration_dirs(project_root: Path, real_root: Path) -> Tuple[List[Path], List[Path]]:
@@ -568,7 +814,7 @@ def _discover_migration_dirs(project_root: Path, real_root: Path) -> Tuple[List[
         for entry in sorted(cur.iterdir(), key=lambda p: p.name):
             if entry.is_symlink() or not entry.is_dir():
                 continue
-            if entry.name in DEFAULT_IGNORED_DIRS:
+            if entry.name in DEFAULT_IGNORED_DIRS or entry.name in TEST_DIR_NAMES:
                 continue
             if entry.name == "versions" and cur.name in {"alembic", "migrations"}:
                 alembic_dirs.append(entry)
@@ -587,7 +833,7 @@ def _check_archived_or_destructive(
     security_root: Path,
     manifest: Dict[str, str],
     matched_manifest_keys: Set[str],
-    destructive_re: Pattern[str],
+    is_alembic: bool,
     destructive_rule_id: str,
     destructive_anchor_prefix: str,
     destructive_label: str,
@@ -612,21 +858,53 @@ def _check_archived_or_destructive(
         return rel_sec
 
     raw_text = mig_file.read_text(encoding="utf-8", errors="replace")
-    if not ALLOW_DESTRUCTIVE_RE.search(raw_text):
-        for ln, code_line in _strip_python_comments_lines(raw_text):
-            if destructive_re.search(code_line):
-                violations.append(
-                    Violation(
-                        destructive_rule_id,
-                        rel_sec,
-                        ln,
-                        f"{destructive_anchor_prefix}:{rel_sec}",
-                        f"Unapproved destructive operation in {destructive_label} '{rel_sec}'",
-                        "Add `# guardrail-allow: destructive-ddl` if intentional",
-                    )
-                )
-                break
+    bad_line = _find_destructive_ddl_line(raw_text, is_alembic=is_alembic)
+    if bad_line is not None:
+        violations.append(
+            Violation(
+                destructive_rule_id,
+                rel_sec,
+                bad_line,
+                f"{destructive_anchor_prefix}:{rel_sec}",
+                f"Unapproved destructive operation in {destructive_label} '{rel_sec}'",
+                "Add `# guardrail-allow: destructive-ddl` if intentional",
+            )
+        )
     return rel_sec
+
+
+def bootstrap_migration_manifest(
+    project_root: Path,
+    security_root: Optional[Path] = None,
+    guardrails_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Initialize migrations.checksums.txt on --update-baseline if missing and migrations exist."""
+    sec_root = security_root if security_root is not None else project_root
+    g_dir = guardrails_dir if guardrails_dir is not None else GUARDRAILS_DIR
+    manifest_path = g_dir / "baselines" / "migrations.checksums.txt"
+    if manifest_path.exists():
+        return None
+    real_root = sec_root.resolve()
+    alembic_dirs, django_dirs = _discover_migration_dirs(project_root, real_root)
+    entries: List[str] = []
+    for versions_dir in alembic_dirs:
+        for mig in sorted(versions_dir.iterdir(), key=lambda p: p.name):
+            if mig.name == "__init__.py" or mig.suffix != ".py" or not _is_safe_file(mig, real_root):
+                continue
+            rel_sec = normalize_path(os.path.relpath(str(mig), str(sec_root)))
+            entries.append(f"{rel_sec}={_sha256_lf_normalized(mig)}")
+    for mig_dir in django_dirs:
+        for mig in sorted(mig_dir.iterdir(), key=lambda p: p.name):
+            if not DJANGO_MIG_RE.match(mig.name) or not _is_safe_file(mig, real_root):
+                continue
+            rel_sec = normalize_path(os.path.relpath(str(mig), str(sec_root)))
+            entries.append(f"{rel_sec}={_sha256_lf_normalized(mig)}")
+    if not entries:
+        return None
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with manifest_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(sorted(entries)) + "\n")
+    return manifest_path
 
 
 def scan_config_and_migrations(
@@ -676,7 +954,7 @@ def scan_config_and_migrations(
                 sec_root,
                 manifest,
                 matched_manifest_keys,
-                ALEMBIC_DESTRUCTIVE_RE,
+                True,
                 "alembic-destructive-ddl",
                 "alembic-ddl",
                 "Alembic migration",
@@ -731,25 +1009,26 @@ def scan_config_and_migrations(
                 sec_root,
                 manifest,
                 matched_manifest_keys,
-                DJANGO_DESTRUCTIVE_RE,
+                False,
                 "django-destructive-ddl",
                 "django-ddl",
                 "Django migration",
                 violations,
             )
-            if prefix in seen_prefixes:
-                violations.append(
-                    Violation(
-                        "django-duplicate-prefix",
-                        rel_proj,
-                        1,
-                        f"django-dup:{prefix}",
-                        f"Duplicate Django migration prefix '{prefix}' (conflicts with {seen_prefixes[prefix]})",
-                        "Run `python manage.py makemigrations --merge` or renumber",
+            if not DJANGO_SQUASHED_RE.match(mig.name):
+                if prefix in seen_prefixes:
+                    violations.append(
+                        Violation(
+                            "django-duplicate-prefix",
+                            rel_proj,
+                            1,
+                            f"django-dup:{prefix}",
+                            f"Duplicate Django migration prefix '{prefix}' (conflicts with {seen_prefixes[prefix]})",
+                            "Run `python manage.py makemigrations --merge` or renumber",
+                        )
                     )
-                )
-            else:
-                seen_prefixes[prefix] = rel_proj
+                else:
+                    seen_prefixes[prefix] = rel_proj
 
     for archived in sorted(manifest.keys()):
         if archived not in matched_manifest_keys:
@@ -770,10 +1049,11 @@ def scan_config_and_migrations(
 def run_self_test() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-config-mig-py-"))
     try:
-        # 1. Config & .env plaintext secrets, URL creds, redaction, metadata exclusion, gitignore
+        # 1. Config & .env plaintext secrets, URL creds, docker-compose/YAML block scalars/lists, INI, gitignore
         repo = tmp_dir / "repo"
         (repo / "config").mkdir(parents=True)
         (repo / "tests" / "fixtures").mkdir(parents=True)
+        (repo / "tests" / "alembic" / "versions").mkdir(parents=True)
         g_dir = repo / "scripts" / "guardrails"
         g_dir.mkdir(parents=True)
 
@@ -790,9 +1070,14 @@ def run_self_test() -> int:
             stderr=subprocess.DEVNULL,
         )
 
-        # Ignored test fixture must NOT be scanned
+        # Ignored test fixture & test migration dir must NOT be scanned
         (repo / "tests" / "fixtures" / "secret.yml").write_text("db:\n  password: test_only_val\n", encoding="utf-8")
-        # Metadata & placeholders must NOT trigger; URL cred on token_url MUST trigger
+        (repo / "tests" / "alembic" / "versions" / "0001_test.py").write_text(
+            'revision = "t1"\nop.drop_table("test_only")\n', encoding="utf-8"
+        )
+
+        # Config YAML: block scalars, docker-compose list env, ${VAR:-...}, !ENV, Jinja, numeric password,
+        # and provider/cookie/column secrets (must NOT be over-excluded!)
         (repo / "config" / "app.yml").write_text(
             "\n".join([
                 "auth:",
@@ -805,6 +1090,30 @@ def run_self_test() -> int:
                 "  private_key: <inject-at-runtime>",
                 "  token_url: https://svc:urlSecret99@auth.example.com/tok",
                 "  nested: { signing_key: inlineYamlSecret99 }",
+                "  banner: |-",
+                "    password: prose_not_a_secret",
+                "    secret: still_prose",
+                "  provider_secret: provSecret99",
+                "  cookie_secret: cookieSecret99",
+                "  column_encryption_key: colEncKey99",
+                "  numeric_password: 123456",
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo / "docker-compose.yml").write_text(
+            "\n".join([
+                "services:",
+                "  db:",
+                "    environment:",
+                "      MYSQL_ALLOW_EMPTY_PASSWORD: \"yes\"",
+                "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}",
+                "      ALT_PASSWORD: ${ALT_PASSWORD:-}",
+                "      BAD_FALLBACK_SECRET: ${BAD_OPT:-hardcoded_fb_99}",
+                "      API_KEY: !ENV ${MY_API_KEY}",
+                '      JINJA_SECRET: "{{ vault_secret }}"',
+                "      - API_TOKEN=list_item_secret_99",
+                "      - SAFE_ENV_REF=${RUNTIME_TOKEN}",
             ])
             + "\n",
             encoding="utf-8",
@@ -813,14 +1122,24 @@ def run_self_test() -> int:
             '[database]\npassword = "toml_secret_val"\nport = 5432\n',
             encoding="utf-8",
         )
+        (repo / "app.ini").write_text(
+            "[app]\nendpoint = https://user:iniUrlSecret99@api.example.com/v1\nhttps://safe.example.com/docs\n",
+            encoding="utf-8",
+        )
 
         # 2. Alembic migrations: archived LF-normalized + multi-head + duplicate rev + unapproved op.drop_table
+        #    + non-SQL help_text string (must NOT trigger) + multiline down_revision with Py3.10 union hint
         alembic_ver = repo / "alembic" / "versions"
         alembic_ver.mkdir(parents=True)
         m1_lf = 'revision = "0001"\ndown_revision = None\n# op.drop_table("safe_comment")\n'
         m1_sha = hashlib.sha256(m1_lf.encode("utf-8")).hexdigest()
         (alembic_ver / "0001_init.py").write_bytes(m1_lf.replace("\n", "\r\n").encode("utf-8"))
-        (alembic_ver / "0002_a.py").write_text('revision = "0002"\ndown_revision = "0001"\n', encoding="utf-8")
+        (alembic_ver / "0002_a.py").write_text(
+            '"""Do not truncate this docstring."""\n'
+            'revision = "0002"\ndown_revision = "0001"\n'
+            'help_text = "Do not truncate this string"\n',
+            encoding="utf-8",
+        )
         (alembic_ver / "0002_b.py").write_text(
             'revision = "0002"\ndown_revision = "0001"\nop.drop_table("users")\n',
             encoding="utf-8",
@@ -829,52 +1148,113 @@ def run_self_test() -> int:
             'revision = "0003"\ndown_revision = "0001"\n',
             encoding="utf-8",
         )
+        (alembic_ver / "0004_exec.py").write_text(
+            'revision = "0004"\ndown_revision = "0003"\n'
+            'def upgrade():\n    op.execute("DROP TABLE temp_cache")\n',
+            encoding="utf-8",
+        )
 
-        # 3. Django migrations: duplicate prefix + unapproved DeleteModel
+        # 3. Django migrations: duplicate prefix + squashed exemption + unapproved DeleteModel + RunSQL
         django_mig = repo / "orders" / "migrations"
         django_mig.mkdir(parents=True)
         (django_mig / "0001_initial.py").write_text("# initial\n", encoding="utf-8")
+        (django_mig / "0001_squashed_0002_auto.py").write_text("# squashed must not collide\n", encoding="utf-8")
         (django_mig / "0002_add.py").write_text("# add\n", encoding="utf-8")
         (django_mig / "0002_drop.py").write_text("operations = [migrations.DeleteModel('Order')]\n", encoding="utf-8")
+        (django_mig / "0003_sql.py").write_text('operations = [migrations.RunSQL("TRUNCATE TABLE audit")]\n', encoding="utf-8")
 
-        (g_dir / "baselines").mkdir(parents=True)
-        (g_dir / "baselines" / "migrations.checksums.txt").write_text(
-            f"alembic/versions/0001_init.py={m1_sha}\n",
-            encoding="utf-8",
-        )
+        # Verify bootstrap_migration_manifest initializes missing manifest and never overwrites existing one
+        boot_path = bootstrap_migration_manifest(repo, repo, g_dir)
+        if boot_path is None or not boot_path.is_file():
+            raise AssertionError("bootstrap_migration_manifest failed to initialize manifest")
+        if bootstrap_migration_manifest(repo, repo, g_dir) is not None:
+            raise AssertionError("bootstrap_migration_manifest must not overwrite existing manifest")
+        # Now set manifest to only 0001_init.py so 0002_b/0004_exec/django are scanned for destructive DDL
+        with (g_dir / "baselines" / "migrations.checksums.txt").open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"alembic/versions/0001_init.py={m1_sha}\n")
 
         violations, _ = scan_config_and_migrations(repo, repo, g_dir)
         rules = [v.rule_id for v in violations]
         anchors = {v.anchor for v in violations}
         formatted = "\n".join(v.format() for v in violations)
 
-        for leaked in ("ignored_local_99", "staging_secret_99", "tracked_secret_99", "urlSecret99", "inlineYamlSecret99", "toml_secret_val"):
+        for leaked in (
+            "ignored_local_99",
+            "staging_secret_99",
+            "tracked_secret_99",
+            "urlSecret99",
+            "inlineYamlSecret99",
+            "toml_secret_val",
+            "list_item_secret_99",
+            "hardcoded_fb_99",
+            "iniUrlSecret99",
+        ):
             if leaked in formatted:
                 raise AssertionError(f"Output leaked secret value: {leaked}")
         if any(".env.local" in v.rel_path for v in violations):
             raise AssertionError("Gitignored untracked .env.local should have been skipped")
+        if any("tests/" in v.rel_path for v in violations):
+            raise AssertionError("tests/ fixture or migration dir should have been skipped")
+        if any("0002_a.py" in v.rel_path and v.rule_id == "alembic-destructive-ddl" for v in violations):
+            raise AssertionError("help_text / docstring in 0002_a.py must NOT trigger alembic-destructive-ddl")
+        if any("prose_not_a_secret" in v.anchor or "app.banner" in v.anchor or "auth.password" in v.anchor for v in violations):
+            raise AssertionError("YAML block scalar prose must NOT trigger secret violation")
+
         for expected_anchor in (
-            "config-secret:<REDACTED>",
+            "config-key:JWT_SIGNING_KEY",
+            "config-key:MASTER_KEY",
+            "config-key:auth.nested.signing_key",
+            "config-key:auth.provider_secret",
+            "config-key:auth.cookie_secret",
+            "config-key:auth.column_encryption_key",
+            "config-key:auth.numeric_password",
+            "config-key:services.db.environment.BAD_FALLBACK_SECRET",
+            "config-key:services.db.environment.API_TOKEN",
+            "config-key:database.password",
             "url-cred:auth.token_url",
+            "url-cred:app.endpoint",
             "alembic-dup:0002",
-            "alembic-heads:0002,0003",
+            "alembic-heads:0002,0004",
             "alembic-ddl:alembic/versions/0002_b.py",
+            "alembic-ddl:alembic/versions/0004_exec.py",
             "django-dup:0002",
             "django-ddl:orders/migrations/0002_drop.py",
+            "django-ddl:orders/migrations/0003_sql.py",
         ):
             if expected_anchor not in anchors:
                 raise AssertionError(f"Missing expected anchor {expected_anchor} in {sorted(anchors)}")
-        for expected_key in (
-            "JWT_SIGNING_KEY",
-            "MASTER_KEY",
-            "auth.token_url",
-            "auth.nested.signing_key",
-            "database.password",
+
+        for unexpected_anchor in (
+            "config-key:services.db.environment.MYSQL_ALLOW_EMPTY_PASSWORD",
+            "config-key:services.db.environment.POSTGRES_PASSWORD",
+            "config-key:services.db.environment.ALT_PASSWORD",
+            "config-key:services.db.environment.API_KEY",
+            "config-key:services.db.environment.JINJA_SECRET",
+            "config-key:services.db.environment.SAFE_ENV_REF",
+            "config-key:app.https",
+            "django-dup:0001",
         ):
-            if f"'{expected_key}'" not in formatted:
-                raise AssertionError(f"Missing expected key '{expected_key}' in violations:\n{formatted}")
-        if rules.count("config-plaintext-secret") != 4:
-            raise AssertionError(f"Expected 4 config-plaintext-secret violations, got {rules.count('config-plaintext-secret')}")
+            if unexpected_anchor in anchors:
+                raise AssertionError(f"Unexpected false-positive anchor {unexpected_anchor}")
+
+        # Verify BaselineRatchet non-collision: 2 distinct secret keys in same file do NOT collapse to <REDACTED>
+        col_dir = tmp_dir / "collision"
+        col_dir.mkdir(parents=True)
+        (col_dir / ".env").write_text("DB_PASSWORD=secret1\nAPI_SECRET=secret2\n", encoding="utf-8")
+        col_v1, _ = scan_config_and_migrations(col_dir, col_dir, col_dir)
+        if len(col_v1) != 2:
+            raise AssertionError(f"Expected 2 secret violations, got {len(col_v1)}")
+        fps = [v.fingerprint for v in col_v1]
+        if fps[0] == fps[1] or any("<REDACTED>" in fp for fp in fps):
+            raise AssertionError(f"Baseline fingerprints collided or redacted key name: {fps}")
+        col_ratchet = BaselineRatchet(col_dir / "baselines" / "check_config_and_migrations.baseline.txt")
+        col_ratchet.write_baseline(col_v1)
+        if col_ratchet.evaluate(col_v1).unbaselined:
+            raise AssertionError("Collision baseline evaluation failed")
+        (col_dir / ".env").write_text("DB_PASSWORD=secret1\nBRAND_NEW_TOKEN=leak_999\n", encoding="utf-8")
+        col_v2, _ = scan_config_and_migrations(col_dir, col_dir, col_dir)
+        if len(col_ratchet.evaluate(col_v2).unbaselined) != 1:
+            raise AssertionError("Replacing secret key A with brand-new key B MUST produce 1 unbaselined violation")
 
         # Test BaselineRatchet & prune_resolved
         ratchet = BaselineRatchet(g_dir / "baselines" / "check_config_and_migrations.baseline.txt")
@@ -884,15 +1264,23 @@ def run_self_test() -> int:
         if len(ratchet.evaluate([*violations, violations[0]]).unbaselined) != 1:
             raise AssertionError("Multiset ratchet missed duplicate violation")
 
+        # Test multiline down_revision fallback regex (including Py3.10+ annotation syntax)
+        ml_rev, ml_down = _parse_alembic_revisions(
+            'revision: str = "0005"\ndown_revision: str | tuple[str, ...] | None = (\n    "0002",\n    "0004",\n)\n'
+        )
+        if ml_rev != "0005" or ml_down != ["0002", "0004"]:
+            raise AssertionError(f"Multiline down_revision parse failed: rev={ml_rev}, down={ml_down}")
+
         # Merge Alembic heads, remove duplicate, allow destructive DDL, and tamper archived migration
         (alembic_ver / "0002_b.py").write_text(
             '# guardrail-allow: destructive-ddl\nrevision = "0002b"\ndown_revision = "0001"\nop.drop_table("users")\n',
             encoding="utf-8",
         )
         (alembic_ver / "0004_merge.py").write_text(
-            'revision = "0004"\ndown_revision = ("0002", "0002b", "0003")\n',
+            'revision = "0004"\ndown_revision = (\n    "0002",\n    "0002b",\n    "0003",\n)\n',
             encoding="utf-8",
         )
+        (alembic_ver / "0004_exec.py").unlink()
         (alembic_ver / "0001_init.py").write_text(m1_lf + "# tampered\n", encoding="utf-8")
 
         second_violations, _ = scan_config_and_migrations(repo, repo, g_dir)
@@ -906,11 +1294,18 @@ def run_self_test() -> int:
         if ratchet.prune_resolved(second_violations) <= 0:
             raise AssertionError("prune_resolved should remove resolved entries")
 
-        # Deleted archived migration check
+        # Deleted archived migration check + malformed Python migration tolerance
         (alembic_ver / "0001_init.py").unlink()
+        (alembic_ver / "0005_bad_indent.py").write_text("revision = '0005'\n\t bad_indent\n", encoding="utf-8")
         third_rules = {v.rule_id for v in scan_config_and_migrations(repo, repo, g_dir)[0]}
         if "migration-deleted" not in third_rules:
             raise AssertionError("Expected migration-deleted when archived file is removed")
+
+        # Empty repo returns checked == 0
+        empty_dir = tmp_dir / "empty"
+        empty_dir.mkdir(parents=True)
+        if scan_config_and_migrations(empty_dir, empty_dir, empty_dir)[1] != 0:
+            raise AssertionError("Expected 0 checked items on empty repo")
 
         print(f"[PASS] {UNIT_NAME} self-test OK")
         return 0
@@ -936,11 +1331,15 @@ def main() -> int:
     violations, checked = scan_config_and_migrations(project_root, security_root, GUARDRAILS_DIR)
 
     if opts.update_baseline:
+        bootstrap_migration_manifest(project_root, security_root, GUARDRAILS_DIR)
         ratchet.write_baseline(violations)
         print(f"[PASS] {UNIT_NAME} baseline updated ({len(violations)} entries)")
         return 0
     if opts.prune_resolved:
         ratchet.prune_resolved(violations)
+    if checked == 0 and not opts.prune_resolved:
+        print("[ERROR] check_config_and_migrations matched 0 config or migration files", file=sys.stderr)
+        return 2
 
     res = ratchet.evaluate(violations)
     for v in res.unbaselined:

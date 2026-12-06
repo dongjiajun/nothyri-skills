@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# @guardrails-version 2.0
 """Zero-dependency guardrail runner & helpers for Python >= 3.8 (`scripts/guardrails/check_runner.py`)."""
 
 import os
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,19 +20,30 @@ CHECK_FILE_RE = re.compile(r"^check[-_].+\.py$")
 GOLDEN_PATH_RE = re.compile(r"<!--\s*GUARDRAIL:\s*golden-path=([^\s>]+)\s*-->")
 COUNTER_RE = re.compile(r"<!--\s*GUARDRAIL:\s*([a-zA-Z0-9_-]+)=(\d+)\s*-->")
 LINK_TITLE_RE = re.compile(r"^(.*?)\s+(?:\"[^\"]*\"|'[^']*')\s*$")
-SECRET_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")
-SECRET_URL_RE = re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^/\s\"'@]+)(@)", re.IGNORECASE)
+SECRET_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"
+)
+SECRET_URL_RE = re.compile(
+    r'''\b([a-z][a-z0-9+.-]{0,15}://[^/\s:@]{1,128}:)([^\s"<>]+)(@[^\s/"'<>@]+)''',
+    re.IGNORECASE,
+)
 SECRET_TOKEN_RE = re.compile(
     r"((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
-    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}"
+    r"|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
 )
 SECRET_BEARER_RE = re.compile(r"(\b(?:Authorization\s*[:=]\s*[\"']?)?Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE)
-_KV_PREFIX = r"([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))"
-SECRET_QUOTED_KV_RE = re.compile(_KV_PREFIX + r"([\"']?\s*[:=]\s*)([\"'])((?:(?!\3)[^\r\n])+)\3", re.IGNORECASE)
+_KV_PREFIX = (
+    r"(?<![a-z0-9_.-])([a-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|secret[_-]?key|signing[_-]?key|encrypt(?:ion)?[_-]?key|master[_-]?key))"
+)
+SECRET_DQ_KV_RE = re.compile(_KV_PREFIX + r'''(["']?\s*[:=]\s*)"((?:\\.|[^"\\\r\n])+)"''', re.IGNORECASE)
+SECRET_SQ_KV_RE = re.compile(_KV_PREFIX + r"""(["']?\s*[:=]\s*)'((?:\\.|[^'\\\r\n])+)'""", re.IGNORECASE)
 SECRET_UNQUOTED_KV_RE = re.compile(_KV_PREFIX + r"(\s*[:=]\s*)([^\"'\s,;}\]]+)", re.IGNORECASE)
 DEFAULT_IGNORED_DIRS: Set[str] = {
     ".git", "node_modules", "target", "build", "dist", "out", ".gradle", ".venv", "venv", "__pycache__",
+    ".next", ".nuxt", ".turbo", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage", "htmlcov",
 }
 
 
@@ -42,6 +55,16 @@ def normalize_path(file_path: Union[str, Path]) -> str:
     return str(file_path).replace("\\", "/")
 
 
+def split_lines(raw: str) -> List[str]:
+    if not raw:
+        return []
+    if raw.endswith("\r\n"):
+        raw = raw[:-2]
+    elif raw.endswith("\n"):
+        raw = raw[:-1]
+    return re.split(r"\r?\n", raw)
+
+
 def redact_secrets(text: str) -> str:
     if not text:
         return ""
@@ -49,7 +72,8 @@ def redact_secrets(text: str) -> str:
     s = SECRET_URL_RE.sub(r"\1<REDACTED>\3", s)
     s = SECRET_TOKEN_RE.sub("<REDACTED_TOKEN>", s)
     s = SECRET_BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
-    s = SECRET_QUOTED_KV_RE.sub(r"\1\2\3<REDACTED>\3", s)
+    s = SECRET_DQ_KV_RE.sub(r'\1\2"<REDACTED>"', s)
+    s = SECRET_SQ_KV_RE.sub(r"\1\2'<REDACTED>'", s)
     return SECRET_UNQUOTED_KV_RE.sub(r"\1\2<REDACTED>", s)
 
 
@@ -59,8 +83,13 @@ def format_fail(rule_id: str, rel_path: Union[str, Path], line: int, message: st
 
 
 def is_within_root(candidate_path: Path, root_path: Path) -> bool:
-    cand = os.path.normcase(os.path.abspath(str(candidate_path)))
-    root = os.path.normcase(os.path.abspath(str(root_path)))
+    cand = os.path.abspath(str(candidate_path))
+    root = os.path.abspath(str(root_path))
+    if os.name == "nt":
+        cand = cand[4:] if cand.startswith("\\\\?\\") else cand
+        root = root[4:] if root.startswith("\\\\?\\") else root
+    cand = os.path.normcase(cand)
+    root = os.path.normcase(root)
     return cand == root or cand.startswith(root if root.endswith(os.sep) else root + os.sep)
 
 
@@ -213,7 +242,7 @@ def verify_index_markdown(
     if not is_within_root(norm_idx, norm_root) or not is_within_root(real_idx, real_root):
         return [Violation("index-outside-root", rel_idx, 1, "outside-root", "Index escapes root", "Keep inside repo")], 0
 
-    lines = real_idx.read_text(encoding="utf-8").splitlines()
+    lines = split_lines(real_idx.read_text(encoding="utf-8", errors="replace"))
     violations: List[Violation] = []
     checked, fence, fence_start = 0, None, 0
     if len(lines) > 120:
@@ -290,13 +319,14 @@ class BaselineRatchet:
     def load_list(self) -> List[str]:
         if not self.baseline_file.exists():
             return []
-        raw_lines = self.baseline_file.read_text(encoding="utf-8").splitlines()
-        return [l.strip() for l in raw_lines if l.strip() and not l.strip().startswith("#")]
+        raw_lines = split_lines(self.baseline_file.read_text(encoding="utf-8", errors="replace"))
+        return [line.strip() for line in raw_lines if line.strip() and not line.strip().startswith("#")]
 
     def write_baseline(self, violations: Iterable[Violation]) -> None:
         entries = sorted(v.fingerprint for v in violations)
         self.baseline_file.parent.mkdir(parents=True, exist_ok=True)
-        self.baseline_file.write_text(("\n".join(entries) + "\n") if entries else "", encoding="utf-8", newline="\n")
+        with self.baseline_file.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(("\n".join(entries) + "\n") if entries else "")
 
     def prune_resolved(self, current_violations: Sequence[Violation]) -> int:
         existing, cur_counts, kept = self.load_list(), Counter(v.fingerprint for v in current_violations), []
@@ -304,9 +334,10 @@ class BaselineRatchet:
             if cur_counts[fp] > 0:
                 kept.append(fp)
                 cur_counts[fp] -= 1
-        if self.baseline_file.exists():
+        if len(kept) != len(existing) and self.baseline_file.exists():
             kept.sort()
-            self.baseline_file.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8", newline="\n")
+            with self.baseline_file.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(("\n".join(kept) + "\n") if kept else "")
         return len(existing) - len(kept)
 
     def evaluate(self, violations: Sequence[Violation]) -> RatchetResult:
@@ -393,6 +424,7 @@ def run_checks(
 ) -> Tuple[int, str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{runner_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(runner_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     final_code, chunks = 0, []
     for file in check_files:
         kw: Dict[str, object] = {
@@ -406,18 +438,25 @@ def run_checks(
             out_t, err_t = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             else:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
             proc.communicate()
             print(f"[ERROR] Check timed out after {timeout_s}s: {file.name}", file=sys.stderr)
             return 2, "".join(chunks)
         if capture:
             chunks.extend([out_t or "", err_t or ""])
-        if proc.returncode == 2:
+        if proc.returncode is None or proc.returncode == 2 or proc.returncode < 0:
             return 2, "".join(chunks)
         if proc.returncode != 0:
             final_code = 1
@@ -429,19 +468,37 @@ def _run_internal_self_test(runner_dir: Path) -> int:
     try:
         sample = "\n".join([
             'db_password="my secret pass"', "api_key: 'x y'", '{"secret": "k1,k2"}',
+            '{"password": "my \\"secret\\" pass"}', "SIGNING_KEY=topsecretvalue123",
             "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456", "openai=sk-proj-1234567890abcdefghij",
-            "gh=github_pat_1234567890abcdefghij", "aws=ASIA1234567890ABCDEF", "url=mysql://root:s3cr3t@localhost/app",
+            "stripe=sk_live_1234567890abcdefgh", "gkey=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGt688",
+            "gh=github_pat_1234567890abcdefghij", "aws=ASIA1234567890ABCDEF",
+            "url=mysql://root:s3cr3t@localhost/app", "url2=postgres://user:p@ssw0rd@db.example.com/app",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\npgpBodyData\n-----END PGP PRIVATE KEY BLOCK-----",
         ])
         red = redact_secrets(sample)
-        leaks = ("my secret pass", "x y", "k1,k2", "payload123", "1234567890abcdefghij", "ASIA1234567890", "s3cr3t", "MIIEow")
+        leaks = (
+            "my secret pass", "x y", "k1,k2", '\\"secret\\"', "topsecretvalue123", "payload123",
+            "1234567890abcdefghij", "sk_live_1234567890", "AIzaSyDaGmWKa4JsXZ", "ASIA1234567890",
+            "s3cr3t", "p@ssw0rd", "MIIEow", "pgpBodyData",
+        )
         for leak in leaks:
             if leak in red:
                 raise AssertionError(f"Redaction leaked: {leak}")
+        if "@db.example.com/app" not in red:
+            raise AssertionError("URL host corrupted")
+        t0 = time.monotonic()
+        redos_out = redact_secrets("a" * 20000 + 'password="unclosed')
+        if (time.monotonic() - t0) >= 0.5 or not redos_out.endswith('password="unclosed'):
+            raise AssertionError("ReDoS check failed")
         ratchet, v1 = BaselineRatchet(tmp_dir / "b.txt"), Violation("r", "a.py", 1, "a", "m", "f")
         ratchet.write_baseline([v1])
         if len(ratchet.evaluate([v1, v1]).unbaselined) != 1:
             raise AssertionError("Multiset duplicate leak")
+        with ratchet.baseline_file.open("a", encoding="utf-8") as fh:
+            fh.write("# keep\n")
+        if ratchet.prune_resolved([v1]) != 0 or "# keep" not in ratchet.baseline_file.read_text(encoding="utf-8"):
+            raise AssertionError("prune_resolved wrote when 0 resolved")
         ratchet.prune_resolved([])
         if ratchet.load_list():
             raise AssertionError("prune_resolved failed")

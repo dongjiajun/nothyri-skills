@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# @guardrails-version 2.0
 """Starter unit verifying engineering-index.md links, golden paths, and optional counters.
 
 Copy into target repo as `scripts/guardrails/checks/check_index_sync.py`.

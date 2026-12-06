@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @guardrails-version 2.0
 /** Zero-dependency guardrail runner & helpers for Node >= 18 (`scripts/guardrails/check-runner.mjs`). */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,21 +11,25 @@ const CHECK_FILE_RE = /^check[-_].+\.mjs$/;
 const GOLDEN_PATH_RE = /<!--\s*GUARDRAIL:\s*golden-path=([^\s>]+)\s*-->/g;
 const COUNTER_RE = /<!--\s*GUARDRAIL:\s*([a-zA-Z0-9_-]+)=(\d+)\s*-->/g;
 const LINK_TITLE_RE = /^(.*?)\s+(?:"[^"]*"|'[^']*')\s*$/;
-const SECRET_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
-const SECRET_URL_RE = /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s@"']+)(@)/gi;
+const SECRET_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
+const SECRET_URL_RE = /\b([a-z][a-z0-9+.-]{0,15}:\/\/[^/\s:@]{1,128}:)([^\s"<>]+)(@[^\s/"'<>@]+)/gi;
 const SECRET_TOKEN_RE = new RegExp(
   '((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}'
-    + '|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}'
+    + '|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}'
+    + '|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}'
     + '|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})',
   'g',
 );
 const SECRET_BEARER_RE = /(\b(?:Authorization\s*[:=]\s*["']?)?Bearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
-const SECRET_KV_PREFIX = '([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))';
-const SECRET_QUOTED_KV_RE = new RegExp(`${SECRET_KV_PREFIX}(["']?\\s*[:=]\\s*)(["'])((?:(?!\\3)[^\\r\\n])+)\\3`, 'gi');
+const SECRET_KV_PREFIX = '(?<![a-z0-9_.-])([a-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key'
+  + '|access[_-]?key|private[_-]?key|secret[_-]?key|signing[_-]?key|encrypt(?:ion)?[_-]?key|master[_-]?key))';
+const SECRET_DQ_KV_RE = new RegExp(`${SECRET_KV_PREFIX}(["']?\\s*[:=]\\s*)"((?:\\\\.|[^"\\\\\\r\\n])+)"`, 'gi');
+const SECRET_SQ_KV_RE = new RegExp(`${SECRET_KV_PREFIX}(["']?\\s*[:=]\\s*)'((?:\\\\.|[^'\\\\\\r\\n])+)'`, 'gi');
 const SECRET_UNQUOTED_KV_RE = new RegExp(`${SECRET_KV_PREFIX}(\\s*[:=]\\s*)([^"'\\s,;}\\]]+)`, 'gi');
 
 export const DEFAULT_IGNORED_DIRS = new Set([
   '.git', 'node_modules', 'target', 'build', 'dist', 'out', '.gradle', '.venv', 'venv', '__pycache__',
+  '.next', '.nuxt', '.turbo', '.tox', '.nox', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'coverage', 'htmlcov',
 ]);
 
 export function shouldIgnoreDir(dirName) {
@@ -46,7 +51,8 @@ export function redactSecrets(text) {
     .replace(SECRET_URL_RE, '$1<REDACTED>$3')
     .replace(SECRET_TOKEN_RE, '<REDACTED_TOKEN>')
     .replace(SECRET_BEARER_RE, '$1<REDACTED_TOKEN>')
-    .replace(SECRET_QUOTED_KV_RE, '$1$2$3<REDACTED>$3')
+    .replace(SECRET_DQ_KV_RE, '$1$2"<REDACTED>"')
+    .replace(SECRET_SQ_KV_RE, "$1$2'<REDACTED>'")
     .replace(SECRET_UNQUOTED_KV_RE, '$1$2<REDACTED>');
 }
 
@@ -58,8 +64,8 @@ export function isWithinRoot(candidatePath, rootPath) {
   let c = path.resolve(candidatePath);
   let r = path.resolve(rootPath);
   if (process.platform === 'win32') {
-    c = c.toLowerCase();
-    r = r.toLowerCase();
+    c = c.replace(/^\\\\\?\\/, '').toLowerCase();
+    r = r.replace(/^\\\\\?\\/, '').toLowerCase();
   }
   return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
@@ -294,10 +300,12 @@ export function parseCliArgs(
     else if (arg === '--update-baseline' && allowBaselineFlags) opts.updateBaseline = true;
     else if (arg === '--prune-resolved' && allowBaselineFlags) opts.pruneResolved = true;
     else if (arg === '--only' && allowRunnerFlags) {
-      if (++i >= argv.length) throw new Error('--only requires value');
+      i += 1;
+      if (i >= argv.length) throw new Error('--only requires value');
       opts.only = argv[i];
     } else if (arg === '--checks-dir' && allowRunnerFlags) {
-      if (++i >= argv.length) throw new Error('--checks-dir requires path');
+      i += 1;
+      if (i >= argv.length) throw new Error('--checks-dir requires path');
       opts.checksDir = path.resolve(argv[i]);
     } else {
       throw new Error(`Unsupported or unknown argument: ${arg}`);
@@ -343,7 +351,7 @@ export class BaselineRatchet {
         curCounts.set(fp, rem - 1);
       }
     }
-    if (fs.existsSync(this.baselineFile)) {
+    if (kept.length !== existing.length && fs.existsSync(this.baselineFile)) {
       fs.writeFileSync(this.baselineFile, kept.length ? `${kept.sort().join('\n')}\n` : '', 'utf8');
     }
     return existing.length - kept.length;
@@ -400,7 +408,8 @@ export function runChecks(checkFiles, forwardedArgs = [], { capture = false, tim
     const outputs = [];
     const next = () => {
       if (idx >= checkFiles.length) return resolve({ code: finalCode, output: outputs.join('') });
-      const file = checkFiles[idx++];
+      const file = checkFiles[idx];
+      idx += 1;
       let timedOut = false;
       const child = spawn(process.execPath, [file, ...forwardedArgs], {
         detached: process.platform !== 'win32',
@@ -412,14 +421,21 @@ export function runChecks(checkFiles, forwardedArgs = [], { capture = false, tim
       }
       const timer = setTimeout(() => {
         timedOut = true;
-        if (process.platform === 'win32') {
-          spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' });
-        } else {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            // child exited concurrently
+        if (child.pid != null) {
+          if (process.platform === 'win32') {
+            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore', timeout: 5000 });
+          } else {
+            try {
+              process.kill(-child.pid, 'SIGKILL');
+            } catch {
+              // child exited concurrently
+            }
           }
+        }
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // child exited concurrently
         }
       }, timeoutMs);
       child.on('error', (err) => {
@@ -446,25 +462,37 @@ async function runInternalSelfTest() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-runner-mjs-'));
   try {
     const sampleSecrets = [
-      'db_password="my secret pass"',
-      "api_key: 'x y'",
-      '{"secret": "k1,k2"}',
+      'db_password="my secret pass"', "api_key: 'x y'", '{"secret": "k1,k2"}',
+      '{"password": "my \\"secret\\" pass"}', 'SIGNING_KEY=topsecretvalue123',
       'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456',
-      'openai=sk-proj-1234567890abcdefghij',
-      'gh=github_pat_1234567890abcdefghij',
-      'aws=ASIA1234567890ABCDEF',
-      'url=mysql://root:s3cr3t@localhost/app',
+      'openai=sk-proj-1234567890abcdefghij', 'stripe=sk_live_1234567890abcdefgh',
+      'gkey=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGt688', 'gh=github_pat_1234567890abcdefghij',
+      'aws=ASIA1234567890ABCDEF', 'url=mysql://root:s3cr3t@localhost/app',
+      'url2=postgres://user:p@ssw0rd@db.example.com/app',
       '-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----',
+      '-----BEGIN PGP PRIVATE KEY BLOCK-----\npgpBodyData\n-----END PGP PRIVATE KEY BLOCK-----',
     ].join('\n');
     const redacted = redactSecrets(sampleSecrets);
-    const leaks = ['my secret pass', 'x y', 'k1,k2', 'payload123', '1234567890abcdefghij', 'ASIA1234567890', 's3cr3t', 'MIIEow'];
+    const leaks = [
+      'my secret pass', 'x y', 'k1,k2', '\\"secret\\"', 'topsecretvalue123', 'payload123',
+      '1234567890abcdefghij', 'sk_live_1234567890', 'AIzaSyDaGmWKa4JsXZ', 'ASIA1234567890',
+      's3cr3t', 'p@ssw0rd', 'MIIEow', 'pgpBodyData',
+    ];
     for (const leak of leaks) {
       if (redacted.includes(leak)) throw new Error(`Redaction leaked: ${leak}`);
     }
+    if (!redacted.includes('@db.example.com/app')) throw new Error('URL host corrupted');
+    const t0 = Date.now();
+    const redosOut = redactSecrets(`${'a'.repeat(20000)}password="unclosed`);
+    if (Date.now() - t0 >= 500 || !redosOut.endsWith('password="unclosed')) throw new Error('ReDoS check failed');
     const ratchet = new BaselineRatchet(path.join(tmpDir, 'b.txt'));
     const v1 = makeViolation('r', 'a.ts', 1, 'anchor', 'm', 'f');
     ratchet.writeBaseline([v1]);
     if (ratchet.evaluate([v1, v1]).unbaselined.length !== 1) throw new Error('Multiset duplicate leak');
+    fs.appendFileSync(ratchet.baselineFile, '# keep\n', 'utf8');
+    if (ratchet.pruneResolved([v1]) !== 0 || !fs.readFileSync(ratchet.baselineFile, 'utf8').includes('# keep')) {
+      throw new Error('pruneResolved wrote when 0 resolved');
+    }
     ratchet.pruneResolved([]);
     if (ratchet.loadList().length !== 0) throw new Error('pruneResolved failed');
 

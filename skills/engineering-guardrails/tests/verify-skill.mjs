@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..');
@@ -27,12 +27,25 @@ function sameResolvedPath(a, b) {
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
-function getTargetDirs() {
-  const home = os.homedir();
-  return [
-    path.join(home, '.agents', 'skills', 'engineering-guardrails'),
-    path.join(home, '.gemini', 'config', 'skills', 'engineering-guardrails'),
+function getTargetDirs(homeDir = os.homedir()) {
+  const targets = [
+    path.join(homeDir, '.agents', 'skills', 'engineering-guardrails'),
+    path.join(homeDir, '.gemini', 'config', 'skills', 'engineering-guardrails'),
   ];
+  for (const parent of [path.join(homeDir, '.claude'), path.join(homeDir, '.codex')]) {
+    if (fs.existsSync(parent)) {
+      targets.push(path.join(parent, 'skills', 'engineering-guardrails'));
+    }
+  }
+  return targets;
+}
+
+export function validateOpenAiYaml(content) {
+  const errors = [];
+  if (!/^\s*allow_implicit_invocation:\s*false\s*$/m.test(content)) {
+    errors.push('agents/openai.yaml must set `allow_implicit_invocation: false`');
+  }
+  return errors;
 }
 
 function resolvePythonBin() {
@@ -132,9 +145,21 @@ function writeJavaStubs(srcRoot) {
     'com/tngtech/archunit/base/DescribedPredicate.java':
       'package com.tngtech.archunit.base;\npublic abstract class DescribedPredicate<T> {\n'
       + '  protected DescribedPredicate(String desc) {}\n  public abstract boolean test(T input);\n}\n',
+    'com/tngtech/archunit/core/domain/JavaAnnotation.java':
+      'package com.tngtech.archunit.core.domain; import java.util.Optional;\n'
+      + 'public interface JavaAnnotation<OWNER> { Optional<Object> get(String property); }\n',
+    'com/tngtech/archunit/core/domain/JavaEnumConstant.java':
+      'package com.tngtech.archunit.core.domain;\n'
+      + 'public interface JavaEnumConstant { String name(); }\n',
+    'com/tngtech/archunit/core/domain/properties/HasAnnotations.java':
+      'package com.tngtech.archunit.core.domain.properties;\n'
+      + 'import com.tngtech.archunit.core.domain.JavaAnnotation; import java.util.Optional;\n'
+      + 'public interface HasAnnotations<SELF extends HasAnnotations<SELF>> {\n'
+      + '  boolean isAnnotatedWith(String t); boolean isMetaAnnotatedWith(String t);\n'
+      + '  Optional<? extends JavaAnnotation<?>> tryGetAnnotationOfType(String t);\n}\n',
     'com/tngtech/archunit/core/domain/properties/CanBeAnnotated.java':
-      'package com.tngtech.archunit.core.domain.properties;\npublic interface CanBeAnnotated {\n'
-      + '  boolean isAnnotatedWith(String t);\n  boolean isMetaAnnotatedWith(String t);\n}\n',
+      'package com.tngtech.archunit.core.domain.properties;\n'
+      + 'public interface CanBeAnnotated extends HasAnnotations<CanBeAnnotated> {}\n',
     'com/tngtech/archunit/core/domain/JavaModifier.java':
       'package com.tngtech.archunit.core.domain;\npublic enum JavaModifier { PUBLIC, PRIVATE, STATIC, FINAL }\n',
     'com/tngtech/archunit/core/domain/JavaType.java':
@@ -146,7 +171,7 @@ function writeJavaStubs(srcRoot) {
     'com/tngtech/archunit/core/domain/JavaMethod.java':
       'package com.tngtech.archunit.core.domain; import java.util.*; import com.tngtech.archunit.core.domain.properties.CanBeAnnotated;\n'
       + 'public interface JavaMethod extends CanBeAnnotated {\n'
-      + '  Set<JavaModifier> getModifiers(); String getFullName(); JavaType getReturnType();\n'
+      + '  JavaClass getOwner(); Set<JavaModifier> getModifiers(); String getFullName(); JavaType getReturnType();\n'
       + '  List<JavaType> getParameterTypes(); Set<JavaMethodCall> getMethodCallsFromSelf();\n}\n',
     'com/tngtech/archunit/core/domain/AccessTarget.java':
       'package com.tngtech.archunit.core.domain; import java.util.Optional;\n'
@@ -262,10 +287,15 @@ function writeJavaStubs(srcRoot) {
 }
 
 function checkJavaTemplates() {
+  const indexTplPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'IndexGuardrailTest.java.tpl');
   const archPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'ArchitectureGuardrailTest.java.tpl');
   const repoTplPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'RepoGuardrailTest.java.tpl');
 
-  for (const [tplPath, name] of [[archPath, 'ArchitectureGuardrailTest.java.tpl'], [repoTplPath, 'RepoGuardrailTest.java.tpl']]) {
+  for (const [tplPath, name] of [
+    [indexTplPath, 'IndexGuardrailTest.java.tpl'],
+    [archPath, 'ArchitectureGuardrailTest.java.tpl'],
+    [repoTplPath, 'RepoGuardrailTest.java.tpl'],
+  ]) {
     const raw = fs.readFileSync(tplPath, 'utf8');
     if (/\bimport\s+java\.net\.http\./.test(raw) || raw.includes('Files.readString(')) {
       throw new Error(`${name} imports JDK 11+ only API (breaks JDK 8 compatibility)`);
@@ -279,17 +309,34 @@ function checkJavaTemplates() {
   try {
     const srcRoot = path.join(tmp, 'src');
     const guardDir = path.join(srcRoot, 'com', 'example', 'guardrails');
-    const outDir = path.join(tmp, 'out');
+    const out8 = path.join(tmp, 'out8');
+    const out11 = path.join(tmp, 'out11');
     fs.mkdirSync(guardDir, { recursive: true });
-    fs.mkdirSync(outDir, { recursive: true });
+    fs.mkdirSync(out8, { recursive: true });
+    fs.mkdirSync(out11, { recursive: true });
     const stubFiles = writeJavaStubs(srcRoot);
 
+    const indexFile = path.join(guardDir, 'IndexGuardrailTest.java');
     const archFile = path.join(guardDir, 'ArchitectureGuardrailTest.java');
     const repoFile = path.join(guardDir, 'RepoGuardrailTest.java');
+    const indexHarnessFile = path.join(guardDir, 'IndexGuardrailBehavioralTest.java');
     const harnessFile = path.join(guardDir, 'RepoGuardrailBehavioralTest.java');
     const archHarnessFile = path.join(guardDir, 'ArchitectureGuardrailBehavioralTest.java');
+    fs.writeFileSync(indexFile, fs.readFileSync(indexTplPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
     fs.writeFileSync(archFile, fs.readFileSync(archPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
     fs.writeFileSync(repoFile, fs.readFileSync(repoTplPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
+    fs.writeFileSync(
+      indexHarnessFile,
+      [
+        'package com.example.guardrails;',
+        'public class IndexGuardrailBehavioralTest {',
+        '  public static void main(String[] args) throws Exception {',
+        '    new IndexGuardrailTest().engineeringIndexMustStayValid();',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
     fs.writeFileSync(
       harnessFile,
       [
@@ -312,20 +359,40 @@ function checkJavaTemplates() {
       archHarnessFile,
       [
         'package com.example.guardrails;',
+        'import com.tngtech.archunit.base.DescribedPredicate;',
         'import com.tngtech.archunit.core.domain.*;',
         'import com.tngtech.archunit.lang.*;',
         'import java.lang.reflect.Method;',
         'import java.util.*;',
         'public class ArchitectureGuardrailBehavioralTest {',
+        '  static final class StubEnum implements JavaEnumConstant {',
+        '    private final String name;',
+        '    StubEnum(String name) { this.name = name; }',
+        '    @Override public String name() { return name; }',
+        '  }',
+        '  static final class StubAnnotation implements JavaAnnotation<Object> {',
+        '    private final Map<String, Object> attrs = new HashMap<>();',
+        '    StubAnnotation with(String k, Object v) { attrs.put(k, v); return this; }',
+        '    @Override public Optional<Object> get(String property) { return Optional.ofNullable(attrs.get(property)); }',
+        '  }',
         '  static final class StubClass implements JavaClass {',
         '    private final String name;',
-        '    private final Set<String> anns;',
-        '    StubClass(String name, String... anns) { this.name = name; this.anns = new HashSet<>(Arrays.asList(anns)); }',
+        '    private final Map<String, StubAnnotation> anns = new HashMap<>();',
+        '    StubClass(String name, String... annTypes) {',
+        '      this.name = name;',
+        '      for (String t : annTypes) { anns.put(t, new StubAnnotation()); }',
+        '    }',
+        '    StubClass withAnn(String type, String attr, String enumConst) {',
+        '      StubAnnotation a = new StubAnnotation();',
+        '      if (attr != null) a.with(attr, new StubEnum(enumConst));',
+        '      anns.put(type, a); return this;',
+        '    }',
         '    @Override public String getName() { return name; }',
         '    @Override public String getSimpleName() { int i = name.lastIndexOf(\'.\'); return i >= 0 ? name.substring(i + 1) : name; }',
         '    @Override public boolean isAssignableTo(String t) { return name.equals(t); }',
-        '    @Override public boolean isAnnotatedWith(String t) { return anns.contains(t); }',
-        '    @Override public boolean isMetaAnnotatedWith(String t) { return anns.contains(t); }',
+        '    @Override public boolean isAnnotatedWith(String t) { return anns.containsKey(t); }',
+        '    @Override public boolean isMetaAnnotatedWith(String t) { return anns.containsKey(t); }',
+        '    @Override public Optional<? extends JavaAnnotation<?>> tryGetAnnotationOfType(String t) { return Optional.ofNullable(anns.get(t)); }',
         '    @Override public Set<JavaMethod> getMethods() { return Collections.emptySet(); }',
         '    @Override public Set<JavaField> getAllFields() { return Collections.emptySet(); }',
         '  }',
@@ -351,17 +418,24 @@ function checkJavaTemplates() {
         '    private final StubClass owner;',
         '    private final String fullName;',
         '    private final Set<JavaMethodCall> calls = new LinkedHashSet<>();',
+        '    private final Map<String, StubAnnotation> anns = new HashMap<>();',
         '    StubMethod(StubClass owner, String fullName) { this.owner = owner; this.fullName = fullName; }',
+        '    StubMethod withAnn(String type) { anns.put(type, new StubAnnotation()); return this; }',
+        '    StubMethod withEnumAnn(String type, String attr, String enumConst) {',
+        '      anns.put(type, new StubAnnotation().with(attr, new StubEnum(enumConst))); return this;',
+        '    }',
         '    void addCall(StubClass targetOwner, String targetFullName, StubMethod resolved) {',
         '      calls.add(new StubCall(owner, targetOwner, new StubTarget(targetFullName, resolved)));',
         '    }',
+        '    @Override public JavaClass getOwner() { return owner; }',
         '    @Override public Set<JavaModifier> getModifiers() { return Collections.emptySet(); }',
         '    @Override public String getFullName() { return fullName; }',
         '    @Override public JavaType getReturnType() { return null; }',
         '    @Override public List<JavaType> getParameterTypes() { return Collections.emptyList(); }',
         '    @Override public Set<JavaMethodCall> getMethodCallsFromSelf() { return calls; }',
-        '    @Override public boolean isAnnotatedWith(String t) { return false; }',
-        '    @Override public boolean isMetaAnnotatedWith(String t) { return false; }',
+        '    @Override public boolean isAnnotatedWith(String t) { return anns.containsKey(t); }',
+        '    @Override public boolean isMetaAnnotatedWith(String t) { return anns.containsKey(t); }',
+        '    @Override public Optional<? extends JavaAnnotation<?>> tryGetAnnotationOfType(String t) { return Optional.ofNullable(anns.get(t)); }',
         '  }',
         '  static final class RecordingEvents implements ConditionEvents {',
         '    final List<String> messages = new ArrayList<>();',
@@ -373,6 +447,12 @@ function checkJavaTemplates() {
         '    m.setAccessible(true);',
         '    return (ArchCondition<JavaMethod>) m.invoke(null);',
         '  }',
+        '  @SuppressWarnings("unchecked")',
+        '  private static DescribedPredicate<JavaMethod> loadTxPredicate() throws Exception {',
+        '    Method m = ArchitectureGuardrailTest.class.getDeclaredMethod("haveActiveTransaction");',
+        '    m.setAccessible(true);',
+        '    return (DescribedPredicate<JavaMethod>) m.invoke(null);',
+        '  }',
         '  private static List<String> evaluate(ArchCondition<JavaMethod> cond, StubMethod root) {',
         '    RecordingEvents ev = new RecordingEvents();',
         '    cond.check(root, ev);',
@@ -380,13 +460,42 @@ function checkJavaTemplates() {
         '  }',
         '  public static void main(String[] args) throws Exception {',
         '    ArchCondition<JavaMethod> cond = loadCondition();',
+        '    DescribedPredicate<JavaMethod> txPred = loadTxPredicate();',
+        '    final String SPRING_TX = "org.springframework.transaction.annotation.Transactional";',
+        '    final String JAKARTA_TX = "jakarta.transaction.Transactional";',
+        '    final String GET_EXCHANGE = "org.springframework.web.service.annotation.GetExchange";',
         '    StubClass svc = new StubClass("com.example.service.OrderService");',
+        '    StubClass txSvc = new StubClass("com.example.service.TxOrderService", SPRING_TX);',
+        '    StubClass nsTxSvc = new StubClass("com.example.service.NsOrderService").withAnn(SPRING_TX, "propagation", "NOT_SUPPORTED");',
+        '    StubClass jTxSvc = new StubClass("com.example.service.JTxOrderService", JAKARTA_TX);',
         '    StubClass helper = new StubClass("com.example.Helper");',
         '    StubClass h1 = new StubClass("com.example.H1");',
         '    StubClass h2 = new StubClass("com.example.H2");',
         '    StubClass h3 = new StubClass("com.example.H3");',
         '    StubClass feign = new StubClass("com.example.client.PayClient", "org.springframework.cloud.openfeign.FeignClient");',
         '    StubClass rest = new StubClass("org.springframework.web.client.RestTemplate");',
+        '    StubClass httpIface = new StubClass("com.example.client.CatalogHttpClient");',
+        '    // 0. @Transactional(NOT_SUPPORTED / NEVER) exemption + method-level override on @Transactional class',
+        '    StubMethod mPlainOnTxClass = new StubMethod(txSvc, "com.example.service.TxOrderService.save()");',
+        '    if (!txPred.test(mPlainOnTxClass)) throw new AssertionError("Expected active tx on @Transactional class method");',
+        '    StubMethod mNotSupStandalone = new StubMethod(svc, "com.example.service.OrderService.read()").withEnumAnn(SPRING_TX, "propagation", "NOT_SUPPORTED");',
+        '    if (txPred.test(mNotSupStandalone)) throw new AssertionError("Expected NOT_SUPPORTED method to be exempt");',
+        '    StubMethod mNotSupOverride = new StubMethod(txSvc, "com.example.service.TxOrderService.readOnlyNoTx()").withEnumAnn(SPRING_TX, "propagation", "NOT_SUPPORTED");',
+        '    if (txPred.test(mNotSupOverride)) throw new AssertionError("Expected method-level NOT_SUPPORTED to override @Transactional class");',
+        '    StubMethod mReqOverride = new StubMethod(nsTxSvc, "com.example.service.NsOrderService.write()").withEnumAnn(SPRING_TX, "propagation", "REQUIRED");',
+        '    if (!txPred.test(mReqOverride)) throw new AssertionError("Expected method-level REQUIRED to override NOT_SUPPORTED class");',
+        '    StubMethod mJakartaNever = new StubMethod(jTxSvc, "com.example.service.JTxOrderService.skip()").withEnumAnn(JAKARTA_TX, "value", "NEVER");',
+        '    if (txPred.test(mJakartaNever)) throw new AssertionError("Expected Jakarta TxType.NEVER to override @Transactional class");',
+        '    // 0b. Method-level @GetExchange detection on unannotated interface/client',
+        '    StubMethod getExchangeTarget = new StubMethod(httpIface, "com.example.client.CatalogHttpClient.find()").withAnn(GET_EXCHANGE);',
+        '    StubMethod localTarget = new StubMethod(httpIface, "com.example.client.CatalogHttpClient.localOnly()");',
+        '    StubMethod txGetEx = new StubMethod(svc, "com.example.service.OrderService.loadCatalog()");',
+        '    txGetEx.addCall(httpIface, getExchangeTarget.getFullName(), getExchangeTarget);',
+        '    List<String> rEx = evaluate(cond, txGetEx);',
+        '    if (rEx.size() != 1 || !rEx.get(0).contains("CatalogHttpClient.find()")) throw new AssertionError("Method-level @GetExchange check failed: " + rEx);',
+        '    StubMethod txLocalIface = new StubMethod(svc, "com.example.service.OrderService.localIface()");',
+        '    txLocalIface.addCall(httpIface, localTarget.getFullName(), localTarget);',
+        '    if (!evaluate(cond, txLocalIface).isEmpty()) throw new AssertionError("Plain method on unannotated interface should not trigger");',
         '    // 1. 1-hop direct Feign and RestTemplate calls -> violated',
         '    StubMethod txFeign = new StubMethod(svc, "com.example.service.OrderService.pay()");',
         '    txFeign.addCall(feign, "com.example.client.PayClient.charge()", null);',
@@ -448,19 +557,28 @@ function checkJavaTemplates() {
       'utf8',
     );
 
+    const allJava = [...stubFiles, indexFile, archFile, repoFile, indexHarnessFile, harnessFile, archHarnessFile];
     runSubprocess(
       'javac',
-      ['--release', '11', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', outDir, ...stubFiles, archFile, repoFile, harnessFile, archHarnessFile],
+      ['--release', '8', '-Xlint:all,-options', '-Werror', '-encoding', 'UTF-8', '-d', out8, ...allJava],
       tmp,
-      'javac --release 11 (ArchUnit + RepoGuardrailTest)',
+      'javac --release 8 (all 3 Java templates)',
     );
-    console.log('[PASS] Both Java templates compiled cleanly (--release 11 -Xlint:all -Werror)');
+    console.log('[PASS] All 3 Java templates compiled cleanly (--release 8 -Xlint:all,-options -Werror)');
 
-    runSubprocess('java', ['-cp', outDir, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest'], tmp, 'java ArchitectureGuardrailBehavioralTest');
-    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (1/2/3-hop BFS, cycles, 4-hop depth bound)');
+    runSubprocess(
+      'javac',
+      ['--release', '11', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', out11, ...allJava],
+      tmp,
+      'javac --release 11 (all 3 Java templates)',
+    );
+    console.log('[PASS] All 3 Java templates compiled cleanly (--release 11 -Xlint:all -Werror)');
 
-    runJavaBehavioralSuite(tmp, outDir);
-    console.log('[PASS] RepoGuardrailTest behavioral suite (multi-module, allowlist, metadata exclusions, URL creds, flow YAML, LF Flyway, nested index)');
+    runSubprocess('java', ['-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest'], tmp, 'java ArchitectureGuardrailBehavioralTest');
+    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (@Transactional NOT_SUPPORTED/NEVER, @GetExchange, 1/2/3/4-hop, cycles)');
+
+    runJavaBehavioralSuite(tmp, out11);
+    console.log('[PASS] RepoGuardrailTest + IndexGuardrailTest behavioral suite verified');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -468,15 +586,20 @@ function checkJavaTemplates() {
 
 function runJavaBehavioralSuite(sandbox, outDir) {
   const runCase = (repoDir, mode, expectPass) => {
-    const res = runSubprocess('java', ['-cp', outDir, 'com.example.guardrails.RepoGuardrailBehavioralTest', mode], repoDir, `java ${mode}`, null, false);
+    const cls = mode === 'lite-index'
+      ? 'com.example.guardrails.IndexGuardrailBehavioralTest'
+      : 'com.example.guardrails.RepoGuardrailBehavioralTest';
+    const args = mode === 'lite-index' ? ['-cp', outDir, cls] : ['-cp', outDir, cls, mode];
+    const res = runSubprocess('java', args, repoDir, `java ${mode}`, null, false);
     if (expectPass && res.status !== 0) throw new Error(`Expected PASS for ${mode} in ${repoDir}:\n${res.stderr}`);
     if (!expectPass && res.status === 0) throw new Error(`Expected FAIL for ${mode} in ${repoDir}`);
     return `${res.stdout || ''}\n${res.stderr || ''}`;
   };
 
-  // Scenario A: valid multi-module repo
+  // Scenario A: valid multi-module repo (camelCase headerToken, non-UTF-8 .properties, YAML --- reset & | block, multi-dialect Flyway, safe SQL literal)
   const validRepo = path.join(sandbox, 'java-valid');
-  fs.mkdirSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration'), { recursive: true });
+  fs.mkdirSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'mysql'), { recursive: true });
+  fs.mkdirSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'postgresql'), { recursive: true });
   fs.mkdirSync(path.join(validRepo, 'src', 'test', 'resources'), { recursive: true });
   fs.writeFileSync(path.join(validRepo, 'pom.xml'), '<project/>\n', 'utf8');
   fs.writeFileSync(path.join(validRepo, 'src', 'test', 'resources', 'doc.md'), '# Doc\n', 'utf8');
@@ -493,18 +616,29 @@ function runJavaBehavioralSuite(sandbox, outDir) {
       '  enable-token: false',
       '  max-token: 100',
       '  header-token: X-Auth-Token',
+      '  headerToken: X-Camel-Token',
       '  token-header: X-Auth-Token',
       '  secret: ENC(abcdef)',
       '  cipher-secret: "{cipher}deadbeef"',
       '  header: Bearer ${AUTH_TOKEN} # runtime',
       'jwt:',
       '  secret-type: HS256',
+      'notes: |',
+      '  password: prose_inside_block_scalar',
       'spring:',
       '  datasource:',
       '    password: ${DB_PASSWORD:} # env var',
       '    password-encoder: bcrypt',
+      '  secret:',
+      '---',
+      'description:',
+      '  value: plainTextAfterDocReset',
     ].join('\n') + '\n',
     'utf8',
+  );
+  fs.writeFileSync(
+    path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'application-latin1.properties'),
+    Buffer.concat([Buffer.from([0x23, 0x20, 0xFF, 0xFE, 0x0A]), Buffer.from('app.name=demo\n', 'utf8')]),
   );
   fs.writeFileSync(
     path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'application-dev.yml'),
@@ -520,16 +654,24 @@ function runJavaBehavioralSuite(sandbox, outDir) {
   const v1SqlCrlf = v1SqlLf.replaceAll('\n', '\r\n');
   const sha = crypto.createHash('sha256').update(v1SqlLf, 'utf8').digest('hex');
   fs.writeFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V1__init.sql'), v1SqlCrlf, 'utf8');
+  fs.writeFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'mysql', 'V1__init.sql'), 'CREATE TABLE m (id INT);\n', 'utf8');
+  fs.writeFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'postgresql', 'V1__init.sql'), 'CREATE TABLE p (id INT);\n', 'utf8');
+  fs.writeFileSync(
+    path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V2__safe_literal.sql'),
+    "INSERT INTO notes(msg) VALUES ('Never run DROP TABLE');\n",
+    'utf8',
+  );
   fs.writeFileSync(
     path.join(validRepo, 'src', 'test', 'resources', 'guardrails-migration-checksums.txt'),
     `module-a/src/main/resources/db/migration/V1__init.sql=${sha}\n`,
     'utf8',
   );
   runCase(validRepo, 'index', true);
+  runCase(validRepo, 'lite-index', true);
   runCase(validRepo, 'config', true);
   runCase(validRepo, 'flyway', true);
 
-  // Scenario B: config plaintext + URL cred + multi-placeholder + allowlist scope check
+  // Scenario B: config plaintext + numeric password + oauth.provider-secret + JDBC ?password= + flow [{password:...}] + allowlist scope check
   fs.appendFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'application-dev.yml'), '  redis:\n    password: redis_leak_val\n', 'utf8');
   const allowScopeOut = runCase(validRepo, 'config', false);
   if (allowScopeOut.includes('redis_leak_val') || !allowScopeOut.includes('spring.redis.password')) {
@@ -544,46 +686,123 @@ function runJavaBehavioralSuite(sandbox, outDir) {
       'spring:',
       '  datasource:',
       '    url: jdbc:mysql://u:urlSecret99@host/db',
+      '  jdbc:',
+      '    url: jdbc:postgresql://host/db?user=app&password=jdbcQuerySecret99',
       '  token: ${A}:midPlain99:${B}',
       '  fb-secret: ${P:fallbackSecret99}',
       'jwt:',
       '  secret-key: hardcodeSecret99',
       'auth:',
       '  token-url: https://u:urlLeak99@host/token',
+      'oauth:',
+      '  provider-secret: oauthProvSec99',
+      'numeric:',
+      '  password: 123456',
       'datasource: { password: flowSecret99 }',
+      'clients: [{ name: c1, password: flowListSecret99 }]',
     ].join('\n') + '\n',
     'utf8',
   );
   const secOut = runCase(secretRepo, 'config', false);
-  for (const leaked of ['urlSecret99', 'midPlain99', 'fallbackSecret99', 'hardcodeSecret99', 'urlLeak99', 'flowSecret99']) {
+  for (const leaked of ['urlSecret99', 'jdbcQuerySecret99', 'midPlain99', 'fallbackSecret99', 'hardcodeSecret99', 'urlLeak99', 'oauthProvSec99', '123456', 'flowSecret99', 'flowListSecret99']) {
     if (secOut.includes(leaked)) throw new Error(`Java config check leaked secret: ${leaked}`);
   }
   for (const expectedKey of [
     'spring.datasource.url',
+    'spring.jdbc.url',
     'spring.token',
     'spring.fb-secret',
     'jwt.secret-key',
     'auth.token-url',
+    'oauth.provider-secret',
+    'numeric.password',
     'datasource.password',
+    'clients.password',
   ]) {
     if (!secOut.includes(expectedKey)) throw new Error(`Java config check missed expected key '${expectedKey}': ${secOut}`);
   }
 
-  // Scenario C: unapproved DROP TABLE, modified archived migration, and empty index
-  fs.writeFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V2__drop.sql'), 'DROP TABLE users;\n', 'utf8');
+  // Scenario C: SQL 'a -- b'; DROP TABLE, V01 vs V1 duplicate, modified archived migration, and empty index (both RepoGuardrailTest & IndexGuardrailTest)
+  const v3Sql = path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V3__drop_after_str.sql');
+  fs.writeFileSync(v3Sql, "SELECT 'a -- b'; DROP TABLE users;\n", 'utf8');
   runCase(validRepo, 'flyway', false);
-  fs.unlinkSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V2__drop.sql'));
+  fs.unlinkSync(v3Sql);
+
+  const v01Sql = path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V01__dup.sql');
+  fs.writeFileSync(v01Sql, 'CREATE TABLE d (id INT);\n', 'utf8');
+  runCase(validRepo, 'flyway', false);
+  fs.unlinkSync(v01Sql);
+
   fs.appendFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V1__init.sql'), '-- tampered\n', 'utf8');
   runCase(validRepo, 'flyway', false);
   fs.writeFileSync(path.join(validRepo, 'src', 'test', 'resources', 'engineering-index.md'), '# Empty Index\n', 'utf8');
   runCase(validRepo, 'index', false);
+  runCase(validRepo, 'lite-index', false);
 }
 
-function verifyE2ERegressions(pyBin) {
+async function verifyE2ERegressions(pyBin) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-v3-e2e-'));
   const extLink = path.join(sandbox, 'monorepo with spaces', 'subpkg', 'docs', 'ext');
   const escIdxLink = path.join(sandbox, 'monorepo with spaces', 'subpkg', 'docs', 'ai-context');
   try {
+    // 0. Python 3.8 compatibility check (no write_text(..., newline=) & AST feature_version=(3, 8))
+    const pyCommonDir = path.join(REPO_ROOT, 'assets', 'common');
+    for (const f of fs.readdirSync(pyCommonDir).filter((n) => n.endsWith('.py'))) {
+      const pySrc = fs.readFileSync(path.join(pyCommonDir, f), 'utf8');
+      if (/\.write_text\([^)]*newline\s*=/.test(pySrc)) {
+        throw new Error(`${f} uses Path.write_text(..., newline=...) which breaks Python < 3.10`);
+      }
+    }
+    runSubprocess(
+      pyBin,
+      [
+        '-B',
+        '-c',
+        'import ast, pathlib, sys; [ast.parse(p.read_text(encoding="utf-8"), filename=str(p), feature_version=(3, 8)) for p in sorted(pathlib.Path(sys.argv[1]).glob("*.py"))]',
+        pyCommonDir,
+      ],
+      pyCommonDir,
+      'PY 3.8 AST parse check',
+    );
+
+    // 0b. ReDoS (<1000ms) & secret redaction checks (AIza, sk_live_, p@ssw0rd@host, SIGNING_KEY, escaped JSON)
+    const { redactSecrets } = await import(pathToFileURL(path.join(pyCommonDir, 'check-runner.mjs')).href);
+    const redSamples = [
+      'g=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe0',
+      's=sk_live_51H7abcDEF1234567890',
+      'u=postgres://user:p@ssw0rd@db.host.internal/app',
+      'SIGNING_KEY=mySignKey99',
+      '{"password":"abc\\"def99","ok":1}',
+    ].join('\n');
+    const jsRed = redactSecrets(redSamples);
+    for (const leak of ['AIzaSyDaGmWKa4JsXZ', 'sk_live_51H7abcDEF1234567890', 'p@ssw0rd', 'mySignKey99', 'def99']) {
+      if (jsRed.includes(leak)) throw new Error(`JS redactSecrets leaked: ${leak}`);
+    }
+    if (!jsRed.includes('@db.host.internal/app')) throw new Error('JS redactSecrets corrupted URL host');
+    for (const payload of [`${'a'.repeat(50000)}password="unclosed`, `Bearer ${'a'.repeat(50000)}`, `https://u:${'a'.repeat(50000)}`]) {
+      const t0 = Date.now();
+      redactSecrets(payload);
+      const dt = Date.now() - t0;
+      if (dt >= 1000) throw new Error(`JS redactSecrets ReDoS guard exceeded 1000ms (${dt}ms)`);
+    }
+    runSubprocess(
+      pyBin,
+      [
+        '-B',
+        '-c',
+        [
+          'import time; from check_runner import redact_secrets',
+          's = "\\n".join(["g=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe0", "s=sk_live_51H7abcDEF1234567890", "u=postgres://user:p@ssw0rd@db.host.internal/app", "SIGNING_KEY=mySignKey99", "{\\"password\\":\\"abc\\\\\\"def99\\",\\"ok\\":1}"])',
+          'r = redact_secrets(s)',
+          'for leak in ("AIzaSyDaGmWKa4JsXZ", "sk_live_51H7abcDEF1234567890", "p@ssw0rd", "mySignKey99", "def99"): assert leak not in r, leak',
+          'assert "@db.host.internal/app" in r',
+          'for p in ("a" * 50000 + "password=\\"unclosed", "Bearer " + "a" * 50000, "https://u:" + "a" * 50000):',
+          '  t0 = time.monotonic(); redact_secrets(p); assert (time.monotonic() - t0) < 1.0',
+        ].join('\n'),
+      ],
+      pyCommonDir,
+      'PY redact_secrets & ReDoS guard',
+    );
     const repo = path.join(sandbox, 'monorepo with spaces');
     const outside = path.join(sandbox, 'outside');
     const guardrails = path.join(repo, 'subpkg', 'scripts', 'guardrails');
@@ -592,6 +811,7 @@ function verifyE2ERegressions(pyBin) {
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'specs'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'subpkg', 'docs', 'ai-context'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'subpkg', 'config'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'subpkg', 'src'), { recursive: true });
     fs.mkdirSync(checks, { recursive: true });
     fs.mkdirSync(subCwd, { recursive: true });
@@ -600,6 +820,7 @@ function verifyE2ERegressions(pyBin) {
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'TOP_SECRET=1\n', 'utf8');
     fs.writeFileSync(path.join(outside, 'engineering-index.md'), '# Outside\n[S](secret.txt)\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'specs', 'openapi.yaml'), 'openapi: 3.1.0\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'subpkg', 'config', 'app.yml'), 'app:\n  port: ${APP_PORT}\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'subpkg', 'src', 'file(1).md'), '# Paren\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'subpkg', 'src', 'app.bin'), Buffer.from([0x80, 0xff, 0x20, 0x6f, 0x6b]));
     fs.writeFileSync(path.join(repo, 'subpkg', 'src', 'server.ts'), 'export const p = process.env.APP_PORT;\n', 'utf8');
@@ -710,7 +931,136 @@ function verifyE2ERegressions(pyBin) {
       throw new Error(`git-monorepo failed gitignore skip or leaked secret:\n${gitMonoOut}`);
     }
 
-    console.log('[PASS] E2E monorepo, git-aware env-parity, config/migrations, Win casing, no-.git container, empty-index & junction escapes verified');
+    // 8. Node root-only monorepo apps/web/app + comment/test-file skip + process.env['KEY'] + 0 checked exit 2
+    const rootOnlyMono = path.join(sandbox, 'node-root-only');
+    const roGuard = path.join(rootOnlyMono, 'scripts', 'guardrails');
+    const roChecks = path.join(roGuard, 'checks');
+    fs.mkdirSync(roChecks, { recursive: true });
+    fs.mkdirSync(path.join(rootOnlyMono, 'apps', 'web', 'app'), { recursive: true });
+    runSubprocess('git', ['init'], rootOnlyMono, 'git init root-only mono');
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-runner.mjs'), path.join(roGuard, 'check-runner.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-env-parity.mjs'), path.join(roChecks, 'check-env-parity.mjs'));
+    fs.writeFileSync(path.join(rootOnlyMono, '.env.example'), 'ROOT_SHARED=ok\nBRACKET_OK=1\n', 'utf8');
+    fs.writeFileSync(
+      path.join(rootOnlyMono, 'apps', 'web', 'app', 'page.tsx'),
+      "// process.env.COMMENT_SKIP\n/* process.env.BLOCK_SKIP */\nexport const v = process.env.ROOT_SHARED + process.env['BRACKET_OK'];\n",
+      'utf8',
+    );
+    fs.writeFileSync(path.join(rootOnlyMono, 'apps', 'web', 'app', 'page.test.tsx'), 'export const t = process.env.TEST_FILE_SKIP;\n', 'utf8');
+    runSubprocess(process.execPath, [path.join(roGuard, 'check-runner.mjs')], rootOnlyMono, 'JS root-only monorepo pass');
+    fs.appendFileSync(path.join(rootOnlyMono, 'apps', 'web', 'app', 'page.tsx'), "export const bad = process.env['MISSING_BRACKET_VAR'];\n", 'utf8');
+    const roFail = runSubprocess(process.execPath, [path.join(roGuard, 'check-runner.mjs')], rootOnlyMono, 'JS root-only bracket fail', null, false);
+    if (roFail.status !== 1 || !`${roFail.stdout}${roFail.stderr}`.includes('MISSING_BRACKET_VAR')) {
+      throw new Error(`Expected exit 1 with MISSING_BRACKET_VAR, got ${roFail.status}: ${roFail.stdout}`);
+    }
+    const emptyNode = path.join(sandbox, 'node-empty');
+    fs.mkdirSync(path.join(emptyNode, 'scripts', 'guardrails', 'checks'), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-runner.mjs'), path.join(emptyNode, 'scripts', 'guardrails', 'check-runner.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-env-parity.mjs'), path.join(emptyNode, 'scripts', 'guardrails', 'checks', 'check-env-parity.mjs'));
+    if (runSubprocess(process.execPath, [path.join(emptyNode, 'scripts', 'guardrails', 'check-runner.mjs')], emptyNode, 'JS 0-checked exit 2', null, false).status !== 2) {
+      throw new Error('Node check-env-parity with 0 checked files did not exit 2');
+    }
+
+    // 9. Anchor non-collision & read-only 0444 baseline --prune-resolved no-op (Node + Python)
+    const nodeCol = path.join(sandbox, 'node-collision');
+    const ncGuard = path.join(nodeCol, 'scripts', 'guardrails');
+    const ncChecks = path.join(ncGuard, 'checks');
+    fs.mkdirSync(ncChecks, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-runner.mjs'), path.join(ncGuard, 'check-runner.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-env-parity.mjs'), path.join(ncChecks, 'check-env-parity.mjs'));
+    fs.writeFileSync(path.join(nodeCol, '.env'), 'DB_PASSWORD=secretAlpha99\nAPI_SECRET=secretBeta99\n', 'utf8');
+    runSubprocess(process.execPath, [path.join(ncGuard, 'check-runner.mjs'), '--update-baseline'], nodeCol, 'JS anchor update-baseline');
+    const jsBase = path.join(ncGuard, 'baselines', 'check-env-parity.baseline.txt');
+    const jsBaseLines = splitLines(fs.readFileSync(jsBase, 'utf8'));
+    if (jsBaseLines.length !== 2 || jsBaseLines[0] === jsBaseLines[1] || jsBaseLines.some((l) => l.includes('<REDACTED>'))) {
+      throw new Error(`JS baseline anchor collision or redaction: ${JSON.stringify(jsBaseLines)}`);
+    }
+    fs.chmodSync(jsBase, 0o444);
+    try {
+      runSubprocess(process.execPath, [path.join(ncGuard, 'check-runner.mjs'), '--prune-resolved'], nodeCol, 'JS 0444 baseline prune no-op');
+    } finally {
+      fs.chmodSync(jsBase, 0o644);
+    }
+    fs.writeFileSync(path.join(nodeCol, '.env'), 'DB_PASSWORD=secretAlpha99\nJWT_TOKEN=secretGamma99\n', 'utf8');
+    if (runSubprocess(process.execPath, [path.join(ncGuard, 'check-runner.mjs')], nodeCol, 'JS anchor replace B->C fail', null, false).status !== 1) {
+      throw new Error('Replacing baselined env key B with key C must fail (non-collision)');
+    }
+
+    const pyCol = path.join(sandbox, 'py-collision');
+    const pcGuard = path.join(pyCol, 'scripts', 'guardrails');
+    const pcChecks = path.join(pcGuard, 'checks');
+    fs.mkdirSync(pcChecks, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_runner.py'), path.join(pcGuard, 'check_runner.py'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_config_and_migrations.py'), path.join(pcChecks, 'check_config_and_migrations.py'));
+    fs.writeFileSync(path.join(pyCol, 'config.yml'), 'api_key: secretAlpha99\ndb_password: secretBeta99\n', 'utf8');
+    runSubprocess(pyBin, ['-B', path.join(pcGuard, 'check_runner.py'), '--update-baseline'], pyCol, 'PY anchor update-baseline');
+    const pyBase = path.join(pcGuard, 'baselines', 'check_config_and_migrations.baseline.txt');
+    const pyBaseLines = splitLines(fs.readFileSync(pyBase, 'utf8'));
+    if (pyBaseLines.length !== 2 || pyBaseLines[0] === pyBaseLines[1] || pyBaseLines.some((l) => l.includes('<REDACTED>'))) {
+      throw new Error(`PY baseline anchor collision or redaction: ${JSON.stringify(pyBaseLines)}`);
+    }
+    fs.chmodSync(pyBase, 0o444);
+    try {
+      runSubprocess(pyBin, ['-B', path.join(pcGuard, 'check_runner.py'), '--prune-resolved'], pyCol, 'PY 0444 baseline prune no-op');
+    } finally {
+      fs.chmodSync(pyBase, 0o644);
+    }
+    fs.writeFileSync(path.join(pyCol, 'config.yml'), 'api_key: secretAlpha99\njwt_secret: secretGamma99\n', 'utf8');
+    if (runSubprocess(pyBin, ['-B', path.join(pcGuard, 'check_runner.py')], pyCol, 'PY anchor replace B->C fail', null, false).status !== 1) {
+      throw new Error('Replacing baselined config key B with key C must fail (non-collision)');
+    }
+
+    // 10. Python docker-compose (${VAR:-changeme}, - TOKEN=secret, | block scalar) + Django *_squashed_* + tests/ skip + IndentationError resilience
+    const pyE2e = path.join(sandbox, 'py-docker-django');
+    const peGuard = path.join(pyE2e, 'scripts', 'guardrails');
+    const peChecks = path.join(peGuard, 'checks');
+    fs.mkdirSync(peChecks, { recursive: true });
+    fs.mkdirSync(path.join(pyE2e, 'orders', 'migrations'), { recursive: true });
+    fs.mkdirSync(path.join(pyE2e, 'tests', 'migrations'), { recursive: true });
+    fs.mkdirSync(path.join(pyE2e, 'alembic', 'versions'), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_runner.py'), path.join(peGuard, 'check_runner.py'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_config_and_migrations.py'), path.join(peChecks, 'check_config_and_migrations.py'));
+    fs.writeFileSync(
+      path.join(pyE2e, 'docker-compose.yml'),
+      [
+        'services:',
+        '  app:',
+        '    description: |',
+        '      password: block_scalar_prose_ignored',
+        '    environment:',
+        '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}',
+        '      - API_TOKEN=composeListSecret99',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(pyE2e, 'orders', 'migrations', '0001_initial.py'), '# init\n', 'utf8');
+    fs.writeFileSync(path.join(pyE2e, 'orders', 'migrations', '0001_squashed_0002_auto.py'), '# squashed\n', 'utf8');
+    fs.writeFileSync(path.join(pyE2e, 'tests', 'migrations', '0001_test.py'), "operations = [migrations.DeleteModel('X')]\n", 'utf8');
+    fs.writeFileSync(path.join(pyE2e, 'alembic', 'versions', '0001_bad_indent.py'), 'revision = "r1"\n\t bad_indent\n', 'utf8');
+    const peFail = runSubprocess(pyBin, ['-B', path.join(peGuard, 'check_runner.py')], pyE2e, 'PY docker-compose/django fail', null, false);
+    const peOut = `${peFail.stdout || ''}\n${peFail.stderr || ''}`;
+    if (peFail.status !== 1 || !peOut.includes('API_TOKEN') || peOut.includes('composeListSecret99')) {
+      throw new Error(`PY docker-compose check unexpected result (${peFail.status}):\n${peOut}`);
+    }
+    if (peOut.includes('POSTGRES_PASSWORD') || peOut.includes('0001_squashed') || peOut.includes('tests/migrations') || peOut.includes('block_scalar')) {
+      throw new Error(`PY docker-compose/django/tests false positive:\n${peOut}`);
+    }
+    fs.writeFileSync(
+      path.join(pyE2e, 'docker-compose.yml'),
+      [
+        'services:',
+        '  app:',
+        '    description: |',
+        '      password: block_scalar_prose_ignored',
+        '    environment:',
+        '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}',
+        '      - API_TOKEN=${API_TOKEN}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    runSubprocess(pyBin, ['-B', path.join(peGuard, 'check_runner.py')], pyE2e, 'PY docker-compose/django/IndentationError pass');
+
+    console.log('[PASS] E2E monorepo, git-aware env-parity, config/migrations, ReDoS/redaction, anchors, 0444 prune, Py3.8 & junction escapes verified');
   } finally {
     removeDirLink(extLink);
     removeDirLink(escIdxLink);
@@ -742,12 +1092,18 @@ function installLinks() {
   }
 }
 
-function verifyAll(checkLinks) {
+async function verifyAll(checkLinks) {
   const skillPath = path.join(REPO_ROOT, 'SKILL.md');
   const skillContent = fs.readFileSync(skillPath, 'utf8');
   const fmErrors = validateSkillFrontmatter(skillContent);
   if (fmErrors.length > 0) throw new Error(fmErrors.join('\n'));
   console.log(`[PASS] SKILL.md frontmatter & budget (${splitLines(skillContent).length}/${MAX_SKILL_LINES} lines)`);
+
+  const openAiPath = path.join(REPO_ROOT, 'agents', 'openai.yaml');
+  if (!fs.existsSync(openAiPath)) throw new Error('Missing skills/engineering-guardrails/agents/openai.yaml');
+  const openAiErrors = validateOpenAiYaml(fs.readFileSync(openAiPath, 'utf8'));
+  if (openAiErrors.length > 0) throw new Error(openAiErrors.join('\n'));
+  console.log('[PASS] agents/openai.yaml verified (allow_implicit_invocation: false)');
 
   const refDocs = fs.readdirSync(path.join(REPO_ROOT, 'references')).filter((f) => f.endsWith('.md')).sort()
     .map((f) => path.join(REPO_ROOT, 'references', f));
@@ -764,7 +1120,8 @@ function verifyAll(checkLinks) {
     console.log(`[PASS] ${name} budget (${count}/${MAX_RUNNER_LINES} lines)`);
   }
 
-  const mdFiles = [skillPath, path.join(REPO_ROOT, 'README.md'), ...refDocs];
+  const rootReadme = path.resolve(REPO_ROOT, '..', '..', 'README.md');
+  const mdFiles = [skillPath, path.join(REPO_ROOT, 'README.md'), ...(fs.existsSync(rootReadme) ? [rootReadme] : []), ...refDocs];
   const linkErrors = mdFiles.flatMap((f) => checkMarkdownLinks(f));
   if (linkErrors.length > 0) throw new Error(linkErrors.join('\n'));
   console.log(`[PASS] Markdown relative links verified across ${mdFiles.length} file(s)`);
@@ -781,7 +1138,7 @@ function verifyAll(checkLinks) {
     console.log(`[PASS] ${label} OK (neutral CWD)`);
   }
 
-  verifyE2ERegressions(pyBin);
+  await verifyE2ERegressions(pyBin);
   if (checkLinks) verifyGlobalLinks();
 }
 
@@ -789,6 +1146,14 @@ function runSelfTests() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-verify-selftest-'));
   try {
     if (validateSkillFrontmatter('---\nname: wrong\n---\n').length < 2) throw new Error('Should reject bad frontmatter');
+    if (validateOpenAiYaml('policy:\n  allow_implicit_invocation: true\n').length !== 1) throw new Error('Should reject allow_implicit_invocation: true');
+    if (validateOpenAiYaml('policy:\n  allow_implicit_invocation: false\n').length !== 0) throw new Error('Should accept allow_implicit_invocation: false');
+    const fakeHome = path.join(tmpDir, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    if (getTargetDirs(fakeHome).length !== 2) throw new Error('Default getTargetDirs should return 2 targets');
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+    if (getTargetDirs(fakeHome).length !== 4) throw new Error('getTargetDirs should include .claude & .codex when parent dirs exist');
     const mdFile = path.join(tmpDir, 'sample.md');
     fs.writeFileSync(mdFile, '[ok](https://example.com)\n`[ignored](./x.md)`\n[bad](./missing.md)\n', 'utf8');
     if (checkMarkdownLinks(mdFile).length !== 1) throw new Error('Should catch 1 broken link');
@@ -798,7 +1163,7 @@ function runSelfTests() {
   }
 }
 
-function main() {
+async function main() {
   const args = new Set(process.argv.slice(2));
   for (const a of args) {
     if (a !== '--self-test' && a !== '--check-links' && a !== '--install-links') {
@@ -809,7 +1174,7 @@ function main() {
   try {
     if (args.has('--self-test')) runSelfTests();
     if (args.has('--install-links')) installLinks();
-    verifyAll(args.has('--check-links') || args.has('--install-links'));
+    await verifyAll(args.has('--check-links') || args.has('--install-links'));
   } catch (err) {
     console.error(`[FAIL] ${err.message}`);
     process.exit(1);

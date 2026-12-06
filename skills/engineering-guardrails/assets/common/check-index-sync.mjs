@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @guardrails-version 2.0
 /**
  * Starter unit verifying engineering-index.md links, golden paths, and optional counters.
  * Copy into target repo as `scripts/guardrails/checks/check-index-sync.mjs`.
