@@ -22,7 +22,10 @@ import com.tngtech.archunit.junit.ArchTest;
 import com.tngtech.archunit.lang.ArchCondition;
 import com.tngtech.archunit.lang.ConditionEvents;
 import com.tngtech.archunit.lang.SimpleConditionEvent;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 
@@ -34,6 +37,8 @@ import java.util.concurrent.Executors;
  */
 @AnalyzeClasses(packages = "{{ROOT_PACKAGE}}", importOptions = ImportOption.DoNotIncludeTests.class)
 public class ArchitectureGuardrailTest {
+
+    private static final int MAX_REMOTE_CALL_DEPTH = 3;
 
     // 1. Forbid upward leaks and skip-layer persistence access (optional layers avoid failures in 3-tier services)
     @ArchTest
@@ -114,19 +119,50 @@ public class ArchitectureGuardrailTest {
         };
     }
 
+    /**
+     * Performs a bounded {@value #MAX_REMOTE_CALL_DEPTH}-hop BFS concrete call-chain traversal from each
+     * {@code @Transactional} method (catches same-class private helpers and concrete helper/gateway classes;
+     * interface-dispatched calls remain a static-bytecode boundary).
+     */
     private static ArchCondition<JavaMethod> notCallRemoteClients() {
-        return new ArchCondition<JavaMethod>("not call remote HTTP/RPC clients directly") {
+        return new ArchCondition<JavaMethod>("not call remote HTTP/RPC clients within bounded call chain") {
             @Override
             public void check(JavaMethod method, ConditionEvents events) {
-                for (JavaMethodCall call : method.getMethodCallsFromSelf()) {
-                    if (isRemoteClientCall(call)) {
-                        String message = method.getFullName()
-                                + " calls remote client " + call.getTarget().getFullName();
-                        events.add(SimpleConditionEvent.violated(call, message));
+                Deque<CallFrame> queue = new ArrayDeque<>();
+                Set<String> visited = new HashSet<>();
+                visited.add(method.getFullName());
+                queue.add(new CallFrame(method, 1, method.getFullName()));
+                while (!queue.isEmpty()) {
+                    CallFrame frame = queue.removeFirst();
+                    for (JavaMethodCall call : frame.method.getMethodCallsFromSelf()) {
+                        if (isRemoteClientCall(call)) {
+                            events.add(SimpleConditionEvent.violated(
+                                    call, frame.chain + " -> " + call.getTarget().getFullName()));
+                        } else if (frame.depth < MAX_REMOTE_CALL_DEPTH
+                                && call.getTargetOwner().getName().startsWith("{{ROOT_PACKAGE}}.")) {
+                            Optional<JavaMethod> next = call.getTarget().resolveMember();
+                            if (next.isPresent() && visited.add(next.get().getFullName())) {
+                                queue.addLast(new CallFrame(
+                                        next.get(), frame.depth + 1,
+                                        frame.chain + " -> " + next.get().getFullName()));
+                            }
+                        }
                     }
                 }
             }
         };
+    }
+
+    private static final class CallFrame {
+        private final JavaMethod method;
+        private final int depth;
+        private final String chain;
+
+        private CallFrame(JavaMethod method, int depth, String chain) {
+            this.method = method;
+            this.depth = depth;
+            this.chain = chain;
+        }
     }
 
     private static boolean isRemoteClientCall(JavaMethodCall call) {

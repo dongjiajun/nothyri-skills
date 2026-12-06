@@ -17,7 +17,8 @@ engineering-guardrails/
 │   │   ├── check-index-sync.mjs                 # Node 索引校验起手样板
 │   │   ├── check-env-parity.mjs                 # Node BaselineRatchet + --prune-resolved 起手样板
 │   │   ├── check_runner.py                      # Python >=3.8 唯一根 Runner（与 Node 对齐）
-│   │   └── check_index_sync.py                  # Python 索引校验起手样板（支持独立单跑）
+│   │   ├── check_index_sync.py                  # Python 索引校验起手样板（支持独立单跑）
+│   │   └── check_config_and_migrations.py       # Python 配置密钥 + Alembic/Django 迁移校验
 │   └── java-microservice/
 │       ├── ArchitectureGuardrailTest.java.tpl   # Checkstyle / JDK 8+ 安全 ArchUnit 1.4.1 模板
 │       └── RepoGuardrailTest.java.tpl           # 零依赖多模块原生 JUnit 索引 + 密钥 + Flyway 校验模板
@@ -28,6 +29,7 @@ engineering-guardrails/
 ## 使用与自检
 
 - **用于目标工程**：在目标仓库输入 `/engineering-guardrails`（二次增量补充请明确附带增量改造授权）。
+- **分级落地（Lite / Full）**：默认依据仓库源码规模与既有门禁自动推荐 **Lite 轻量档**（源码 `< 30` 文件或已有成熟边界工具：受检索引 + 最小索引校验 + `AGENTS.md` 定界块）或 **Full 完整档**（全套护栏 + 基线棘轮），亦可在调用时显式指定档位。
 - **新增工程方向**：在 `references/` 新增 `<stack>.md`，并在 [SKILL.md](./SKILL.md) 路由区补一条指针。
 - **修改后自检**：全局目录通过目录联接实时映射本仓库，改动即时生效；运行：
   ```powershell

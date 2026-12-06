@@ -46,8 +46,19 @@ public class RepoGuardrailTest {
     private static final Pattern COUNTER_RE =
             Pattern.compile("<!--\\s*GUARDRAIL:\\s*([a-zA-Z0-9_-]+)=(\\d+)\\s*-->");
     private static final Pattern LINK_TITLE_RE = Pattern.compile("^(.*?)\\s+(?:\"[^\"]*\"|'[^']*')\\s*$");
+    // Customize when spring.flyway.locations points outside db/migration (relative to src/main/resources)
+    private static final List<String> MIGRATION_SUBDIRS = Collections.unmodifiableList(
+            Arrays.asList("db/migration"));
     private static final Pattern SENSITIVE_KEY_RE = Pattern.compile(
-            "(?i)^[a-z0-9_.-]*(password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key)$");
+            "(?i)^[a-z0-9_.-]*(password|passwd|secret|token|api[-_]?key|access[-_]?key|"
+            + "private[-_]?key|secret[-_]?key|signing[-_]?key|encrypt(?:ion)?[-_]?key|master[-_]?key)$");
+    private static final Pattern NON_SECRET_KEY_RE = Pattern.compile(
+            "(?i)(?:^(?:enable|disable|allow|require|use|has|is|max|min|expire|ttl|timeout|header|cookie|"
+            + "param|query|field|column|claim|prefix|suffix|type|alg|algorithm|format|mode|strategy|"
+            + "encoder|provider|issuer|subject|audience|name|path|file|location|url|uri|endpoint)[-_]"
+            + "|[-_](?:header|cookie|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|"
+            + "millis|ms|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|provider|"
+            + "name|path|file|location|uri|url|endpoint|enabled|disabled|required|length|size|count)$)");
     private static final Pattern URL_CRED_RE = Pattern.compile("://[^/\\s:@]*:([^/\\s@]+)@");
     private static final Pattern NUMBER_OR_DURATION_RE = Pattern.compile("^\\d+(?:\\.\\d+)?[smhdSMHD]?$");
     private static final Pattern FLYWAY_VER_RE = Pattern.compile("^V([0-9]+(?:[._][0-9]+)*)__.+\\.sql$");
@@ -266,14 +277,92 @@ public class RepoGuardrailTest {
             String key = stripQuotes(work.substring(0, sep).trim());
             String parentKey = keyStack.isEmpty() ? "" : keyStack.get(keyStack.size() - 1);
             String fullKey = keyStack.isEmpty() ? key : String.join(".", keyStack) + "." + key;
-            String val = stripQuotes(stripYamlComment(work.substring(sep + 1)).trim());
-            if (val.isEmpty()) {
+            String rawVal = stripYamlComment(work.substring(sep + 1)).trim();
+            if (rawVal.isEmpty()) {
                 indentStack.add(new int[] {indent});
                 keyStack.add(key);
                 continue;
             }
-            checkConfigEntry(rel, ln, fullKey, parentKey, val, allowlist, findings);
+            if (rawVal.startsWith("{") && rawVal.endsWith("}")) {
+                scanYamlFlowMapping(rel, ln, fullKey, rawVal, allowlist, findings);
+                continue;
+            }
+            checkConfigEntry(rel, ln, fullKey, parentKey, stripQuotes(rawVal), allowlist, findings);
         }
+    }
+
+    private static void scanYamlFlowMapping(String rel, int ln, String fullKey, String flowVal,
+            Set<String> allowlist, List<String> findings) {
+        if (allowlist.contains(rel + "|" + fullKey)) {
+            return;
+        }
+        String parentLeaf = fullKey.contains(".") ? fullKey.substring(fullKey.lastIndexOf('.') + 1) : fullKey;
+        String inner = flowVal.substring(1, flowVal.length() - 1).trim();
+        for (String entry : splitFlowEntries(inner)) {
+            int subSep = findYamlSep(entry);
+            if (subSep <= 0) {
+                scanUrlCreds(rel, ln, fullKey, entry, allowlist, findings);
+                continue;
+            }
+            String subKey = stripQuotes(entry.substring(0, subSep).trim());
+            String subRawVal = entry.substring(subSep + 1).trim();
+            String subFullKey = fullKey + "." + subKey;
+            if (subRawVal.startsWith("{") && subRawVal.endsWith("}")) {
+                scanYamlFlowMapping(rel, ln, subFullKey, subRawVal, allowlist, findings);
+            } else {
+                checkConfigEntry(rel, ln, subFullKey, parentLeaf, stripQuotes(subRawVal), allowlist, findings);
+            }
+        }
+    }
+
+    private static List<String> splitFlowEntries(String inner) {
+        List<String> entries = new ArrayList<>();
+        if (inner.isEmpty()) {
+            return entries;
+        }
+        char quote = 0;
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        int start = 0;
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            if (c == '\\' && quote == '"') {
+                i++;
+                continue;
+            }
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{') {
+                braceDepth++;
+            } else if (c == '}') {
+                if (braceDepth > 0) {
+                    braceDepth--;
+                }
+            } else if (c == '[') {
+                bracketDepth++;
+            } else if (c == ']') {
+                if (bracketDepth > 0) {
+                    bracketDepth--;
+                }
+            } else if (c == ',' && braceDepth == 0 && bracketDepth == 0) {
+                String part = inner.substring(start, i).trim();
+                if (!part.isEmpty()) {
+                    entries.add(part);
+                }
+                start = i + 1;
+            }
+        }
+        String tail = inner.substring(start).trim();
+        if (!tail.isEmpty()) {
+            entries.add(tail);
+        }
+        return entries;
     }
 
     private static void checkConfigEntry(String rel, int ln, String fullKey, String parentKey,
@@ -282,11 +371,14 @@ public class RepoGuardrailTest {
             return;
         }
         String leaf = fullKey.contains(".") ? fullKey.substring(fullKey.lastIndexOf('.') + 1) : fullKey;
-        boolean leafSensitive = SENSITIVE_KEY_RE.matcher(leaf).matches();
+        boolean leafSensitive = !NON_SECRET_KEY_RE.matcher(leaf).find()
+                && SENSITIVE_KEY_RE.matcher(leaf).matches();
         boolean wrappedSensitive = ("value".equalsIgnoreCase(leaf)
                 || "raw".equalsIgnoreCase(leaf)
                 || "text".equalsIgnoreCase(leaf))
-                && !parentKey.isEmpty() && SENSITIVE_KEY_RE.matcher(parentKey).matches();
+                && !parentKey.isEmpty()
+                && !NON_SECRET_KEY_RE.matcher(parentKey).find()
+                && SENSITIVE_KEY_RE.matcher(parentKey).matches();
         if ((leafSensitive || wrappedSensitive) && isPlaintextSecretValue(val)) {
             findings.add(rel + ":" + ln + " key=" + fullKey);
             return;
@@ -365,6 +457,16 @@ public class RepoGuardrailTest {
     }
 
     private static List<Path> discoverResourceDirs(Path repoRoot, boolean migrationsOnly) throws IOException {
+        Path resourcesSuffix = Paths.get("src", "main", "resources");
+        List<Path> migrationSuffixes = new ArrayList<>();
+        if (migrationsOnly) {
+            for (String sub : MIGRATION_SUBDIRS) {
+                String cleaned = normalize(sub == null ? "" : sub.trim()).replaceAll("^/+|/+$", "");
+                if (!cleaned.isEmpty()) {
+                    migrationSuffixes.add(resourcesSuffix.resolve(cleaned).normalize());
+                }
+            }
+        }
         List<Path> found = new ArrayList<>();
         Files.walkFileTree(repoRoot, new SimpleFileVisitor<Path>() {
             @Override
@@ -376,13 +478,17 @@ public class RepoGuardrailTest {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 Path norm = dir.toAbsolutePath().normalize();
-                if (!migrationsOnly && norm.endsWith(Paths.get("src", "main", "resources"))) {
+                if (!migrationsOnly && norm.endsWith(resourcesSuffix)) {
                     found.add(norm);
                     return FileVisitResult.SKIP_SUBTREE;
                 }
-                if (migrationsOnly && norm.endsWith(Paths.get("src", "main", "resources", "db", "migration"))) {
-                    found.add(norm);
-                    return FileVisitResult.SKIP_SUBTREE;
+                if (migrationsOnly) {
+                    for (Path suffix : migrationSuffixes) {
+                        if (norm.endsWith(suffix)) {
+                            found.add(norm);
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                    }
                 }
                 return FileVisitResult.CONTINUE;
             }
@@ -607,7 +713,8 @@ public class RepoGuardrailTest {
                 }
             } else if (c == '"' || c == '\'') {
                 quote = c;
-            } else if (c == ':' && (i + 1 == s.length() || Character.isWhitespace(s.charAt(i + 1)))) {
+            } else if (c == ':' && (i + 1 == s.length() || Character.isWhitespace(s.charAt(i + 1))
+                    || (i > 0 && (s.charAt(i - 1) == '"' || s.charAt(i - 1) == '\'')))) {
                 return i;
             }
         }

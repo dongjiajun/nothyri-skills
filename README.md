@@ -21,7 +21,7 @@ nothyri-skills/
 
 | Skill | 说明 | 文档 |
 |---|---|---|
-| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill：通过语言原生测试与精简根部检查脚本，为 Java / TypeScript / Web / Python 工程建立可执行架构护栏与受检工程索引（含标杆链路）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
+| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill：支持 Lite/Full 分级落地，通过语言原生测试与精简根部检查脚本，为 Java / TypeScript / Web / Python 工程建立可执行架构护栏与受检工程索引（含标杆链路）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
 
 ## 安装与使用
 
@@ -44,5 +44,5 @@ node skills/engineering-guardrails/tests/verify-skill.mjs --install-links
 修改或更新 Skill 后运行自检：
 
 ```powershell
-node skills/engineering-guardrails/tests/verify-skill.mjs --self-test
+node skills/engineering-guardrails/tests/verify-skill.mjs --self-test --check-links
 ```

@@ -13,7 +13,7 @@
 |---|---|---|
 | 模块隔离与单向通信 | 既有 ESLint `no-restricted-imports`（或独立轻量 `dependency-cruiser`） | 禁止同级业务 `modules/` 间直接相互 import（强制走事件总线/公共契约）；禁止 UI 层反向引内部实现。 |
 | 共享包与 API 契约同步 | `scripts/guardrails/checks/check-contract-freshness.mjs` | 若存在 `openapi.yaml` + 生成 SDK 脚本（或 workspace 共享包），校验产物存在性、关键版本号对齐与显式导出。 |
-| 环境变量与密钥防线 | [`check-env-parity.mjs`](../assets/common/check-env-parity.mjs) | 演示完整 `BaselineRatchet` + `--prune-resolved`：核对 `.env.example` 与 `src/` 键集并扫描根 `.env*` 明文密钥（脱敏仅报键名）。 |
+| 环境变量与密钥防线 | [`check-env-parity.mjs`](../assets/common/check-env-parity.mjs) | 自动发现深度 ≤ 3 的 Monorepo 子包 `.env.example`（继承根键）并扫描 `src`/`app`/`pages`/`lib` 等目录；基于 3 态 `.gitignore` 感知跳过未追踪已忽略的本地 `.env*`（已追踪或未忽略 `.env*` 必扫），配合 `BaselineRatchet` + `--prune-resolved` 脱敏防漏。 |
 | 工程索引与标杆链路 | [`check-index-sync.mjs`](../assets/common/check-index-sync.mjs) | 校验 `engineering-index.md` 链接、`golden-path` 与实数统计哨兵（挂载于根 `package.json` `verify`/`check`）。 |
 
 ## 3. Python 工程高 ROI 护栏清单
@@ -21,5 +21,5 @@
 | 检查维度 | 推荐载体（优先复用既有工具） | 落地标准 |
 |---|---|---|
 | 分层依赖边界 | `import-linter`（若已有 `pyproject.toml` 可选加入 dev 依赖）或 `ruff` 规则 | 锁定 `api`/`routes` → `services` → `domain`/`repositories` 单向依赖与环路检测。 |
-| 配置与迁移安全 | `scripts/guardrails/checks/check_config_and_migrations.py` | 扫描非占位符明文凭据（使用 `redact_secrets` 脱敏）；若存在 Alembic/Django 迁移目录，校验唯一 head/版本递增与 SHA-256 防篡改清单。 |
+| 配置与迁移安全 | [`check_config_and_migrations.py`](../assets/common/check_config_and_migrations.py) | 扫描 `.env*`（3 态 `.gitignore` 感知）及 `.yml`/`.yaml`/`.toml`/`.ini`/`.cfg` 明文凭据与 URL 凭据（含非密钥元信息排除，不泄原文）；校验 Alembic（重复 `revision`/多 `head`）与 Django（重复数字前缀/`DeleteModel`）迁移、`migrations.checksums.txt`（LF 归一化 SHA-256）防篡改与未授权破坏性 DDL；支持 `BaselineRatchet`、`--prune-resolved` 与 `--self-test`。 |
 | 工程索引与标杆链路 | [`check_index_sync.py`](../assets/common/check_index_sync.py) | 校验索引相对链接、`golden-path`（兼容非 UTF-8 文件）与动态计数，挂载于 `pytest`/CI check 入口。 |
