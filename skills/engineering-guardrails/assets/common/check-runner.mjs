@@ -461,23 +461,22 @@ export function runChecks(checkFiles, forwardedArgs = [], { capture = false, tim
 async function runInternalSelfTest() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-runner-mjs-'));
   try {
+    const [oa, st, gg, gh, aw, jw, hdr, ftr] = [
+      'sk' + '-proj-' + '0'.repeat(20), 'sk' + '_live_' + '1'.repeat(24), 'AIza' + 'Sy' + '2'.repeat(33),
+      'github' + '_pat_' + '3'.repeat(20), 'ASIA' + '4'.repeat(16), 'eyJ' + 'hbGciOiJIUzI1NiJ9.payload123.sig456',
+      '-----BEGIN ', '-----END ',
+    ];
     const sampleSecrets = [
       'db_password="my secret pass"', "api_key: 'x y'", '{"secret": "k1,k2"}',
       '{"password": "my \\"secret\\" pass"}', 'SIGNING_KEY=topsecretvalue123',
-      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456',
-      'openai=sk-proj-1234567890abcdefghij', 'stripe=sk_live_1234567890abcdefgh',
-      'gkey=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGt688', 'gh=github_pat_1234567890abcdefghij',
-      'aws=ASIA1234567890ABCDEF', 'url=mysql://root:s3cr3t@localhost/app',
-      'url2=postgres://user:p@ssw0rd@db.example.com/app',
-      '-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----',
-      '-----BEGIN PGP PRIVATE KEY BLOCK-----\npgpBodyData\n-----END PGP PRIVATE KEY BLOCK-----',
+      `Authorization: Bearer ${jw}`, `openai=${oa}`, `stripe=${st}`, `gkey=${gg}`, `gh=${gh}`, `aws=${aw}`,
+      'url=mysql://root:s3cr3t@localhost/app', 'url2=postgres://user:p@ssw0rd@db.example.com/app',
+      `${hdr}RSA PRIVATE KEY-----\nMIIEow\n${ftr}RSA PRIVATE KEY-----`,
+      `${hdr}PGP PRIVATE KEY BLOCK-----\npgpBodyData\n${ftr}PGP PRIVATE KEY BLOCK-----`,
     ].join('\n');
     const redacted = redactSecrets(sampleSecrets);
-    const leaks = [
-      'my secret pass', 'x y', 'k1,k2', '\\"secret\\"', 'topsecretvalue123', 'payload123',
-      '1234567890abcdefghij', 'sk_live_1234567890', 'AIzaSyDaGmWKa4JsXZ', 'ASIA1234567890',
-      's3cr3t', 'p@ssw0rd', 'MIIEow', 'pgpBodyData',
-    ];
+    const leaks = ['my secret pass', 'x y', 'k1,k2', '\\"secret\\"', 'topsecretvalue123', 'payload123',
+      oa, st, gg, gh, aw, 's3cr3t', 'p@ssw0rd', 'MIIEow', 'pgpBodyData'];
     for (const leak of leaks) {
       if (redacted.includes(leak)) throw new Error(`Redaction leaked: ${leak}`);
     }

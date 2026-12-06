@@ -466,21 +466,27 @@ def run_checks(
 def _run_internal_self_test(runner_dir: Path) -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-runner-py-"))
     try:
+        oa = "sk" + "-proj-" + "0" * 20
+        st = "sk" + "_live_" + "1" * 24
+        gg = "AIza" + "Sy" + "2" * 33
+        gh = "github" + "_pat_" + "3" * 20
+        aw = "ASIA" + "4" * 16
+        jw = "eyJ" + "hbGciOiJIUzI1NiJ9.payload123.sig456"
+        hdr, ftr = "-----BEGIN ", "-----END "
         sample = "\n".join([
             'db_password="my secret pass"', "api_key: 'x y'", '{"secret": "k1,k2"}',
             '{"password": "my \\"secret\\" pass"}', "SIGNING_KEY=topsecretvalue123",
-            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456", "openai=sk-proj-1234567890abcdefghij",
-            "stripe=sk_live_1234567890abcdefgh", "gkey=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGt688",
-            "gh=github_pat_1234567890abcdefghij", "aws=ASIA1234567890ABCDEF",
+            f"Authorization: Bearer {jw}", f"openai={oa}",
+            f"stripe={st}", f"gkey={gg}",
+            f"gh={gh}", f"aws={aw}",
             "url=mysql://root:s3cr3t@localhost/app", "url2=postgres://user:p@ssw0rd@db.example.com/app",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----\npgpBodyData\n-----END PGP PRIVATE KEY BLOCK-----",
+            f"{hdr}RSA PRIVATE KEY-----\nMIIEow\n{ftr}RSA PRIVATE KEY-----",
+            f"{hdr}PGP PRIVATE KEY BLOCK-----\npgpBodyData\n{ftr}PGP PRIVATE KEY BLOCK-----",
         ])
         red = redact_secrets(sample)
         leaks = (
             "my secret pass", "x y", "k1,k2", '\\"secret\\"', "topsecretvalue123", "payload123",
-            "1234567890abcdefghij", "sk_live_1234567890", "AIzaSyDaGmWKa4JsXZ", "ASIA1234567890",
-            "s3cr3t", "p@ssw0rd", "MIIEow", "pgpBodyData",
+            oa, st, gg, gh, aw, "s3cr3t", "p@ssw0rd", "MIIEow", "pgpBodyData",
         )
         for leak in leaks:
             if leak in red:

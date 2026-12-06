@@ -765,17 +765,19 @@ async function verifyE2ERegressions(pyBin) {
       'PY 3.8 AST parse check',
     );
 
-    // 0b. ReDoS (<1000ms) & secret redaction checks (AIza, sk_live_, p@ssw0rd@host, SIGNING_KEY, escaped JSON)
+    // 0b. ReDoS (<1000ms) & secret redaction checks (Google, Stripe, URL @, SIGNING_KEY, escaped JSON)
     const { redactSecrets } = await import(pathToFileURL(path.join(pyCommonDir, 'check-runner.mjs')).href);
+    const ggTest = 'AIza' + 'Sy' + '2'.repeat(33);
+    const stTest = 'sk' + '_live_' + '1'.repeat(24);
     const redSamples = [
-      'g=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe0',
-      's=sk_live_51H7abcDEF1234567890',
+      `g=${ggTest}`,
+      `s=${stTest}`,
       'u=postgres://user:p@ssw0rd@db.host.internal/app',
       'SIGNING_KEY=mySignKey99',
       '{"password":"abc\\"def99","ok":1}',
     ].join('\n');
     const jsRed = redactSecrets(redSamples);
-    for (const leak of ['AIzaSyDaGmWKa4JsXZ', 'sk_live_51H7abcDEF1234567890', 'p@ssw0rd', 'mySignKey99', 'def99']) {
+    for (const leak of [ggTest, stTest, 'p@ssw0rd', 'mySignKey99', 'def99']) {
       if (jsRed.includes(leak)) throw new Error(`JS redactSecrets leaked: ${leak}`);
     }
     if (!jsRed.includes('@db.host.internal/app')) throw new Error('JS redactSecrets corrupted URL host');
@@ -792,9 +794,10 @@ async function verifyE2ERegressions(pyBin) {
         '-c',
         [
           'import time; from check_runner import redact_secrets',
-          's = "\\n".join(["g=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe0", "s=sk_live_51H7abcDEF1234567890", "u=postgres://user:p@ssw0rd@db.host.internal/app", "SIGNING_KEY=mySignKey99", "{\\"password\\":\\"abc\\\\\\"def99\\",\\"ok\\":1}"])',
+          'gg = "AIza" + "Sy" + "2" * 33; st = "sk" + "_live_" + "1" * 24',
+          's = "\\n".join([f"g={gg}", f"s={st}", "u=postgres://user:p@ssw0rd@db.host.internal/app", "SIGNING_KEY=mySignKey99", "{\\"password\\":\\"abc\\\\\\"def99\\",\\"ok\\":1}"])',
           'r = redact_secrets(s)',
-          'for leak in ("AIzaSyDaGmWKa4JsXZ", "sk_live_51H7abcDEF1234567890", "p@ssw0rd", "mySignKey99", "def99"): assert leak not in r, leak',
+          'for leak in (gg, st, "p@ssw0rd", "mySignKey99", "def99"): assert leak not in r, leak',
           'assert "@db.host.internal/app" in r',
           'for p in ("a" * 50000 + "password=\\"unclosed", "Bearer " + "a" * 50000, "https://u:" + "a" * 50000):',
           '  t0 = time.monotonic(); redact_secrets(p); assert (time.monotonic() - t0) < 1.0',
@@ -1092,7 +1095,42 @@ function installLinks() {
   }
 }
 
+function checkNoSecretLiterals() {
+  const tokenPatterns = [
+    ['Google API key', /AIza[0-9A-Za-z_-]{35}/],
+    ['Stripe secret key', /(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}/],
+    ['GitHub token', /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/],
+    ['AWS key ID', /(?:AKIA|ASIA)[0-9A-Z]{16}/],
+    ['OpenAI-style key', /sk-[A-Za-z0-9_-]{20,}/],
+    ['PEM private key header', /-----BEGIN (?:RSA|EC|OPENSSH|DSA|PGP|ENCRYPTED) PRIVATE KEY/],
+  ];
+  const files = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) {
+        if (ent.name !== '.git' && ent.name !== '__pycache__' && ent.name !== 'node_modules') walk(path.join(dir, ent.name));
+      } else if (ent.isFile()) {
+        files.push(path.join(dir, ent.name));
+      }
+    }
+  };
+  walk(REPO_ROOT);
+  const rootReadme = path.resolve(REPO_ROOT, '..', '..', 'README.md');
+  if (fs.existsSync(rootReadme)) files.push(rootReadme);
+  for (const file of files) {
+    const raw = fs.readFileSync(file, 'utf8');
+    for (const [label, re] of tokenPatterns) {
+      if (re.test(raw)) {
+        throw new Error(`Contiguous synthetic secret literal (${label}) in ${normalizePath(path.relative(REPO_ROOT, file))}`);
+      }
+    }
+  }
+  console.log(`[PASS] Zero contiguous secret-like test literals across ${files.length} file(s)`);
+}
+
 async function verifyAll(checkLinks) {
+  checkNoSecretLiterals();
   const skillPath = path.join(REPO_ROOT, 'SKILL.md');
   const skillContent = fs.readFileSync(skillPath, 'utf8');
   const fmErrors = validateSkillFrontmatter(skillContent);
