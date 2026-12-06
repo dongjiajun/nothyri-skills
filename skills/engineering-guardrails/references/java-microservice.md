@@ -1,36 +1,44 @@
-# Java 后端 / 微服务工程指南
+# Java 后端 / 微服务工程指南（v3.0）
 
-适用于 Maven / Gradle 构建的 Java 后端与微服务仓库。**全部护栏由原生 JUnit 测试类直接承载**，不引入多 JVM 脚本桥接与外部解释器依赖。
+适用于 Maven / Gradle 构建的 Java 后端与微服务仓库。v3 将原单体测试拆分为**公共底座 + 4 个模块化原生 JUnit 测试模板**，全部保持 JDK 8+ 兼容，不跨 JVM 桥接脚本。
 
-## 1. 工程信号与环境兼容性探测
+## 1. 模块化 5 模板与按需选用（One-Check-One-Owner）
 
-| 维度 | 探测目标 | 判定与落盘策略 |
+| 模板 | 职责与触发条件 | 依赖与特性 |
 |---|---|---|
-| 构建与引擎 | `pom.xml`、`build.gradle*`、JDK 版本、`junit-jupiter` vs JUnit 4 | 识别聚合模块与测试引擎；确认 `test` 依赖解析与 Docker 上下文 |
-| 真实包名 | `controller`/`web`/`interfaces`、`service`/`application`、`domain`、`mapper`/`repository`/`dao` | 提取 `{{ROOT_PACKAGE}}` 与后缀；不把 `infrastructure` 强划入 `Persistence` |
-| 接口与实体 | `@RestController` / `@Controller+@ResponseBody` / `@FeignClient` / `@DubboService` / `@GrpcService`；`@Entity` / `@TableName` / `*DO` / `*PO` | 判定 API 与持久化实体隔离规则（均支持组合元注解） |
-| 稳定性与迁移 | `@Transactional`（Spring / Jakarta / Javax）、`Feign`/`Dubbo`/`@*Exchange`/`RestTemplate`/`WebClient`/`RestClient`/`HttpClient`、`application*.yml`/`bootstrap*.yml`、`db/migration/*.sql` | 判定事务远程调用、配置密钥与迁移不可变性校验 |
+| [`GuardrailSupport.java.tpl`](../assets/java-microservice/GuardrailSupport.java.tpl) | 必选公共底座（`repoRoot` 定位、manifest 解析、`--fix`/`warn` 判定、glob 计数与字节级 LF SHA-256） | 零外部依赖，JDK 8+ |
+| [`IndexGuardrailTest.java.tpl`](../assets/java-microservice/IndexGuardrailTest.java.tpl) | 索引链接、`golden-path` 与受管计数器校验；**仅纯 Java 仓启用**（混合仓已由根 Runner 持有时跳过） | 支持 `-Dguardrails.fix=true` 对齐计数 |
+| [`ConfigSecretGuardrailTest.java.tpl`](../assets/java-microservice/ConfigSecretGuardrailTest.java.tpl) | 多文档 YAML/Properties 密钥扫描（流式映射、块标量、JDBC/URL 凭据、allowlist 白名单） | 零外部依赖，JDK 8+ |
+| [`MigrationGuardrailTest.java.tpl`](../assets/java-microservice/MigrationGuardrailTest.java.tpl) | Flyway 版本重复/前缀归一化、去注释 DDL 检查与 LF SHA-256 不可变清单 | 支持 `-Dguardrails.fix=true` 追加新迁移哈希 |
+| [`ArchitectureGuardrailTest.java.tpl`](../assets/java-microservice/ArchitectureGuardrailTest.java.tpl) | 分层隔离、实体隔离、3 跳 `@Transactional` 远程调用链与非托管线程池检测 | JUnit 5 + `archunit-junit5:1.4.1` |
 
-## 2. 落点、构建挂载与离线 / JDK 8 / JUnit 4 降级
+> 注：旧版单体 `RepoGuardrailTest` 已退役；执行 `guardrails.mjs adopt` 会自动迁移为上述模块化单元并清理旧单体文件。
 
-- **落点**：单模块放 `src/test/java/<rootPackagePath>/guardrails/`（替换 `{{ROOT_PACKAGE}}`）；多模块聚合工程**必须**落于可加载全业务类路径的 **`<packaging>jar</packaging>` 装配/验证模块**（**严禁**放于 `<packaging>pom</packaging>` 父/聚合 POM，Maven 会跳过 `pom` 模块的 Surefire 测试）。测试类会自动向上定位 `repoRoot` 并递归扫描各子模块 `*/src/main/resources` 与 `db/migration`。在 `AGENTS.md` 注明 `mvn -pl <子模块>` 局部运行不会触发该验证模块。
-- **构建挂载与模板**：
-  - **Lite 档（纯索引最小校验，零依赖，JDK 8+）**：拷贝 [`IndexGuardrailTest.java.tpl`](../assets/java-microservice/IndexGuardrailTest.java.tpl)，仅校验受检工程索引链接、`golden-path` 与实数统计哨兵。
-  - **Full 档 · 索引/密钥/迁移护栏（零外部依赖，JDK 8+）**：拷贝 [`RepoGuardrailTest.java.tpl`](../assets/java-microservice/RepoGuardrailTest.java.tpl)，一步完成**多模块工程索引（含 `src/test/resources/engineering-index.md`）**、**收紧后的 YAML/Properties 密钥扫描**（覆盖 `secret-key`/`signing-key`/`encryption-key`/`master-key` 与流式 YAML `{ k: v }`，排除 `NON_SECRET_KEY_RE` 元信息后缀/前缀但仍强制扫 URL 内嵌凭据，不打印原文）与 **Flyway LF 归一化 SHA-256 清单及去注释 DDL 检查**（通过顶层 `MIGRATION_SUBDIRS` 常量适配自定义 `spring.flyway.locations`）。
-  - **Full 档 · ArchUnit 字节码护栏（JDK 8+ & JUnit 5）**：先用离线安全命令试跑（`mvn -o test-compile` 或 `gradle testClasses --offline`；仅在私服缓存就绪或显式允许联网且支持 JUnit 5 时，于 `test` scope 最小引入 `com.tngtech.archunit:archunit-junit5:1.4.1` 并启用 [`ArchitectureGuardrailTest.java.tpl`](../assets/java-microservice/ArchitectureGuardrailTest.java.tpl)；Gradle 需声明 `useJUnitPlatform()`）。
-  - **离线私服缺依赖 / JUnit 4 降级**：跳过 ArchUnit 依赖注入（不破坏现有构建），仅落地 `RepoGuardrailTest` 或 `IndexGuardrailTest`；降级 JUnit 4 时须同步改四项：`import org.junit.Test;`、`import static org.junit.Assert.assertTrue;` / `fail;`、所有 `@Test` 方法加 `public`、并将 **`assertTrue(cond, msg)` 反序改为 JUnit 4 的 `assertTrue(msg, cond)`**。
-- **ArchUnit 只读棘轮**（`src/test/resources/archunit.properties`）：
+## 2. 落点、特性裁剪与运行期参数
+
+- **`<packaging>jar</packaging>` 模块落点**：单模块放 `src/test/java/<rootPackagePath>/guardrails/`；多模块聚合工程**必须**落于可加载全业务类路径的 **`<packaging>jar</packaging>` 装配/验证模块**（**严禁**放于 `<packaging>pom</packaging>` 父/聚合 POM，Surefire 会跳过 `pom` 模块测试）。在 `AGENTS.md` 注明 `mvn -pl <子模块>` 局部运行不会触发该验证模块。
+- **特性块按需裁剪（`// guardrails:feature`）**：`ArchitectureGuardrailTest` 内使用 `// guardrails:feature feign|dubbo|grpc|http-exchange` ... `// guardrails:end` 包裹特定微服务规则（`dubbo` 同时包裹 `JavaField` import）。`guardrails.mjs` 按探测到的依赖自动裁剪未启用块，避免 `-Xlint:all` 报未使用导入或空规则噪音。
+- **观察期与安全自愈参数**：
+  - `-Dguardrails.mode=warn`（或 `.guardrails/manifest.json` `"mode": "warn"`）：违规打印 `[WARN]` 而不中断构建，适合存量项目观察期。
+  - `-Dguardrails.fix=true`：`IndexGuardrailTest` 自动更新 `engineering-index.md` 中已注册的漂移计数；`MigrationGuardrailTest` 仅对**新增未归档** `.sql` 迁移（跳过 `R__*.sql` 与破坏性 DDL）追加 `rel/path=sha256` 到 `guardrails-migration-checksums.txt`，绝不篡改已归档哈希。
+- **离线 / JUnit 4 降级**：私服无 ArchUnit 缓存时跳过 `ArchitectureGuardrailTest`；降级 JUnit 4 时替换 `org.junit.Test` / `Assert`、为 `@Test` 加 `public`，并将 `assertTrue(cond, msg)` 改为 `assertTrue(msg, cond)`。
+
+## 3. ArchUnit Store、`allowStoreUpdate` 与 `.gitattributes`
+
+- **只读棘轮配置（`src/test/resources/archunit.properties`）**：
   ```properties
   # [engineering-guardrails]
   freeze.store.default.path=src/test/resources/guardrails-archunit-store
   freeze.store.default.allowStoreCreation=false
   freeze.store.default.allowStoreUpdate=false
   ```
-  提交态**双 `false`** 保证只读；首次建库临时设 `allowStoreCreation=true`，**向已有 Store 新增规则**需临时设 `allowStoreUpdate=true`（或传 `-Darchunit.freeze.refreeze=true`），跑完立即锁回双 `false`。**多模块注意**：切勿对 `src/test/resources` 开 Maven resource filtering（会破坏 Spring `${VAR}`）；在**验证模块 POM** 的 Surefire `<systemPropertyVariables>` 中传 `archunit.freeze.store.default.path=${project.basedir}/src/test/resources/guardrails-archunit-store`。
-- **Flyway 清单与 Liquibase 提示**：存量 `db/migration/*.sql` 按 `rel/path=sha256` 存入永久文件 `src/test/resources/guardrails-migration-checksums.txt`（算哈希前须 `\r\n`→`\n` 归一化以保证 Windows/Linux CI 一致）。若 `spring.flyway.locations` 指向自定义目录，修改 `RepoGuardrailTest` 顶部 `MIGRATION_SUBDIRS` 常量；若项目使用 Liquibase（`db/changelog/`），按同等哈希防篡改与破坏性 DDL 规则扩展该测试即可。
+  提交态保持双 `false` 只读；首次建库临时设 `allowStoreCreation=true`，**向已有 Store 新增规则**需临时设 `allowStoreUpdate=true`（或传 `-Darchunit.freeze.refreeze=true`），生成后立即锁回双 `false`。多模块在验证模块 POM Surefire `<systemPropertyVariables>` 传入 `archunit.freeze.store.default.path=${project.basedir}/src/test/resources/guardrails-archunit-store`，勿对 `src/test/resources` 开 resource filtering。
+- **`.gitattributes` LF 规则**：为防止 Windows/Linux 换行符差异导致 ArchUnit Store 哈希或只读比对误报，在仓库 `.gitattributes` 补充：
+  ```gitattributes
+  **/guardrails-archunit-store/** text eol=lf
+  ```
 
-## 3. 规则适配、静态检查排除与 Docker 避坑
+## 4. 规则边界、静态门禁排除与 Docker 适配
 
-- **包规则、豁免与调用链边界**：`ArchitectureGuardrailTest` 启用 `.withOptionalLayers(true)` 兼容三层服务，`Api` 层默认排除 `..api..` 以免误伤 `Service` 调用 Feign/Dubbo 客户端接口（仅当 `..api..` 为入站端点时手动加回）；`@Transactional(propagation = NOT_SUPPORTED / NEVER)` 方法**自动豁免**事务远程调用检查；同步识别 Spring Boot 3 方法级/接口级 `@*Exchange`（HTTP Interface）远程调用。采用**有界 3 跳具体调用链 BFS**（`MAX_REMOTE_CALL_DEPTH = 3`，覆盖同类私有辅助方法与具体 Helper/Gateway 类；**接口动态派发、Lambda 合成方法体与编程式 `TransactionTemplate` 回调属于静态字节码分析边界，不跨越未解析实现**）；采用小驼峰方法级 `@ArchTest`，勿开与分层冲突的顶层 `slices()`。
-- **严苛企业仓静态检查排除**：若仓库开启严格 Checkstyle / SpotBugs / PMD 门禁，在对应过滤/排除配置中添加 `guardrails/**`（或对应测试包路径），避免模板样式误报阻断构建。
-- **Docker 与白名单**：若 Dockerfile 仅 `COPY src`，索引可放 `src/test/resources/engineering-index.md`（测试类自动识别）；有意保留的本地占位密码写入 `src/test/resources/guardrails-config-allowlist.txt`（精确全路径 `rel/path|spring.datasource.password`）。
+- **静态边界**：启用 `.withOptionalLayers(true)`；`Api` 层默认排除 `..api..` 以免误伤远程客户端接口；`@Transactional(propagation = NOT_SUPPORTED / NEVER)` 自动豁免；3 跳 BFS 覆盖具体类与私有方法（动态代理/Lambda/`TransactionTemplate` 为静态字节码边界）。
+- **静态检查与白名单**：严格 Checkstyle / SpotBugs / PMD 仓需排除 `guardrails/**`；Docker 仅 `COPY src` 时索引放 `src/test/resources/engineering-index.md`；有意保留的本地占位密码写入 `src/test/resources/guardrails-config-allowlist.txt`（格式 `rel/path|key`）。

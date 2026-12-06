@@ -15,11 +15,19 @@ nothyri-skills/
         ├── agents/
         │   └── openai.yaml
         ├── references/
+        │   ├── protocol.md
+        │   ├── java-microservice.md
+        │   ├── ts-python-stacks.md
+        │   └── manual.md
         ├── assets/
+        │   ├── tools/
+        │   │   └── guardrails.mjs
         │   ├── common/
         │   └── java-microservice/
+        │       ├── GuardrailSupport.java.tpl
         │       ├── IndexGuardrailTest.java.tpl
-        │       ├── RepoGuardrailTest.java.tpl
+        │       ├── ConfigSecretGuardrailTest.java.tpl
+        │       ├── MigrationGuardrailTest.java.tpl
         │       └── ArchitectureGuardrailTest.java.tpl
         └── tests/
 ```
@@ -28,7 +36,7 @@ nothyri-skills/
 
 | Skill | 说明 | 文档 |
 |---|---|---|
-| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill：支持 Lite/Full 分级落地，通过语言原生测试与精简根部检查脚本，为 Java / TypeScript / Web / Python 工程建立可执行架构护栏、受检工程索引（含标杆链路）与跨 Agent `AGENTS.md` 锚点。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
+| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill（v3.0）：提供确定性脚手架 `guardrails.mjs`（`doctor`/`install`/`adopt`/`upgrade`/`status`/`remove`）、`.guardrails/manifest.json` 资产隔离、`warn` 观察期与 `--fix` 自愈，通过 5 个模块化 Java 模板与根部 Node/Python Runner 建立可执行架构护栏、受检工程索引与跨 Agent `AGENTS.md` 锚点（无 Node >= 18 时提供 `manual.md` 离线兜底）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
 
 ## 安装与使用
 

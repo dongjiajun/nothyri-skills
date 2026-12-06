@@ -1,86 +1,90 @@
 package {{ROOT_PACKAGE}}.guardrails;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 /**
- * [engineering-guardrails] Lite-tier JUnit 5 index guardrail (JDK 8+, zero extra dependencies).
- * Verifies engineering-index.md line budget, relative links, golden-paths, and registered counters.
+ * [engineering-guardrails] Standalone JUnit 5 index guardrail (JDK 8+, zero extra dependencies).
+ * Verifies engineering-index.md line budget, relative links, golden-paths, and manifest counters.
+ * Supports -Dguardrails.fix=true and -Dguardrails.mode=warn (or .guardrails/manifest.json).
  *
- * @guardrails-version 2.0
+ * @guardrails-version 3.0.0
+ * @guardrails-managed
  */
 public class IndexGuardrailTest {
 
     private static final int MAX_INDEX_LINES = 120;
-    private static final boolean IS_WINDOWS =
-            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final Pattern GOLDEN_PATH_RE =
             Pattern.compile("<!--\\s*GUARDRAIL:\\s*golden-path=([^\\s>]+)\\s*-->");
     private static final Pattern COUNTER_RE =
-            Pattern.compile("<!--\\s*GUARDRAIL:\\s*([a-zA-Z0-9_-]+)=(\\d+)\\s*-->");
+            Pattern.compile("(<!--\\s*GUARDRAIL:\\s*)([a-zA-Z0-9_-]+)=(\\d+)(\\s*-->)");
+    private static final Pattern INLINE_BACKTICK_RE = Pattern.compile("`[^`\\r\\n]+`");
     private static final Pattern LINK_TITLE_RE = Pattern.compile("^(.*?)\\s+(?:\"[^\"]*\"|'[^']*')\\s*$");
     private static final Pattern FENCE_OPEN_RE = Pattern.compile("^(`{3,}|~{3,})(.*)$");
 
     @Test
     void engineeringIndexMustStayValid() throws IOException {
-        Path repoRoot = findRepoRoot();
+        Path repoRoot = GuardrailSupport.findRepoRoot();
         Path realRoot = repoRoot.toRealPath();
         Path indexFile = resolveIndexFile(repoRoot);
         List<String> lines;
         Path baseDir;
         if (indexFile != null) {
-            if (Files.isSymbolicLink(indexFile) || !isWithinRoot(indexFile, repoRoot)
-                    || !isWithinRoot(indexFile.toRealPath(), realRoot)) {
+            if (Files.isSymbolicLink(indexFile) || !GuardrailSupport.isWithinRoot(indexFile, repoRoot)
+                    || !GuardrailSupport.isWithinRoot(indexFile.toRealPath(), realRoot)) {
                 fail("Engineering index file escapes repository root: " + indexFile);
                 return;
             }
-            try (InputStream in = Files.newInputStream(indexFile)) {
-                lines = readLinesTolerant(in);
-            }
+            lines = GuardrailSupport.readLinesTolerant(indexFile);
             baseDir = indexFile.getParent() != null ? indexFile.getParent() : repoRoot;
         } else {
-            try (InputStream in = IndexGuardrailTest.class.getClassLoader()
-                    .getResourceAsStream("engineering-index.md")) {
-                if (in == null) {
-                    fail("Expected engineering-index.md in docs/ai-context/, src/test/resources/, "
-                            + "scripts/guardrails/, or classpath");
-                    return;
-                }
-                lines = readLinesTolerant(in);
+            lines = GuardrailSupport.resolveTestResourceLines(
+                    IndexGuardrailTest.class, repoRoot, "engineering-index.md");
+            if (lines == null) {
+                fail("Expected engineering-index.md in docs/ai-context/, src/test/resources/, "
+                        + "scripts/guardrails/, or classpath");
+                return;
             }
             baseDir = resolveClasspathBaseDir(repoRoot, realRoot);
         }
 
+        Map<String, Integer> counters = GuardrailSupport.resolveManifestCounters(repoRoot);
+        if (GuardrailSupport.isFixMode() && indexFile != null && !counters.isEmpty()) {
+            int fixed = fixDriftedCounters(indexFile, lines, counters);
+            if (fixed > 0) {
+                System.out.println("[FIXED] Updated " + fixed + " counter(s) in " + indexFile.getFileName());
+                lines = GuardrailSupport.readLinesTolerant(indexFile);
+            }
+        }
+
+        List<String> violations = validateIndexLines(repoRoot, realRoot, baseDir, lines, counters);
+        GuardrailSupport.reportOrFail(repoRoot, "engineering-index.md violations", violations);
+    }
+
+    private static List<String> validateIndexLines(Path repoRoot, Path realRoot, Path baseDir,
+            List<String> lines, Map<String, Integer> counters) {
         List<String> violations = new ArrayList<>();
         if (lines.size() > MAX_INDEX_LINES) {
             violations.add("line-budget: engineering-index.md has " + lines.size()
                     + " lines (limit: " + MAX_INDEX_LINES + ")");
         }
-        // Register project-specific counters when adding <!-- GUARDRAIL: key=N -->
-        Map<String, Integer> counters = Collections.emptyMap();
         int checkedCount = 0;
         String fenceChar = null;
         int fenceLen = 0;
@@ -104,7 +108,8 @@ public class IndexGuardrailTest {
                 }
                 continue;
             }
-            String cleanedLine = rawLine.replaceAll("`[^`\\r\\n]+`", "");
+
+            String cleanedLine = INLINE_BACKTICK_RE.matcher(rawLine).replaceAll("");
             Matcher gp = GOLDEN_PATH_RE.matcher(cleanedLine);
             while (gp.find()) {
                 checkedCount++;
@@ -125,11 +130,13 @@ public class IndexGuardrailTest {
             Matcher cm = COUNTER_RE.matcher(cleanedLine);
             while (cm.find()) {
                 checkedCount++;
-                String key = cm.group(1);
+                String key = cm.group(2);
+                int actual = Integer.parseInt(cm.group(3));
                 if (!counters.containsKey(key)) {
                     violations.add("unknown-counter line " + ln + ": unregistered key '" + key + "'");
-                } else if (Integer.parseInt(cm.group(2)) != counters.get(key)) {
-                    violations.add("counter-drift line " + ln + ": '" + key + "' expected " + counters.get(key));
+                } else if (actual != counters.get(key)) {
+                    violations.add("counter-drift line " + ln + ": '" + key + "' expected "
+                            + counters.get(key) + " (Run: mvn test -Dguardrails.fix=true)");
                 }
             }
         }
@@ -139,19 +146,75 @@ public class IndexGuardrailTest {
         if (checkedCount == 0 && violations.isEmpty()) {
             violations.add("empty-checks: engineering-index.md has 0 verifiable links, golden-paths, or counters");
         }
-        assertTrue(violations.isEmpty(),
-                "engineering-index.md violations:\n - " + String.join("\n - ", violations));
+        return violations;
     }
 
-    private static List<String> readLinesTolerant(InputStream in) throws IOException {
-        BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)));
-        List<String> lines = new ArrayList<>();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            lines.add(line);
+    private static int fixDriftedCounters(Path indexFile, List<String> lines, Map<String, Integer> counters)
+            throws IOException {
+        int fixed = 0;
+        List<String> updated = new ArrayList<>(lines.size());
+        String fenceChar = null;
+        int fenceLen = 0;
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (fenceChar == null) {
+                Matcher fm = FENCE_OPEN_RE.matcher(trimmed);
+                if (fm.matches()) {
+                    String marker = fm.group(1);
+                    if (!(marker.charAt(0) == '`' && fm.group(2).contains(marker))) {
+                        fenceChar = marker.substring(0, 1);
+                        fenceLen = marker.length();
+                    }
+                    updated.add(rawLine);
+                    continue;
+                }
+            } else {
+                if (trimmed.length() >= fenceLen && isFenceClosing(trimmed, fenceChar.charAt(0), fenceLen)) {
+                    fenceChar = null;
+                }
+                updated.add(rawLine);
+                continue;
+            }
+            StringBuilder out = new StringBuilder(rawLine.length());
+            Matcher bt = INLINE_BACKTICK_RE.matcher(rawLine);
+            int pos = 0;
+            while (bt.find()) {
+                fixed += replaceCountersInSlice(rawLine.substring(pos, bt.start()), counters, out);
+                out.append(bt.group());
+                pos = bt.end();
+            }
+            fixed += replaceCountersInSlice(rawLine.substring(pos), counters, out);
+            updated.add(out.toString());
         }
-        return lines;
+        if (fixed > 0) {
+            String orig = GuardrailSupport.readStringTolerant(indexFile);
+            String eol = orig.contains("\r\n") ? "\r\n" : "\n";
+            boolean trailingEol = orig.endsWith("\n") || orig.endsWith("\r");
+            String body = String.join(eol, updated) + (trailingEol ? eol : "");
+            Files.write(indexFile, body.getBytes(StandardCharsets.UTF_8));
+        }
+        return fixed;
+    }
+
+    private static int replaceCountersInSlice(String slice, Map<String, Integer> counters, StringBuilder out) {
+        Matcher cm = COUNTER_RE.matcher(slice);
+        int fixed = 0;
+        int last = 0;
+        while (cm.find()) {
+            out.append(slice, last, cm.start());
+            String key = cm.group(2);
+            int curVal = Integer.parseInt(cm.group(3));
+            Integer expected = counters.get(key);
+            if (expected != null && curVal != expected.intValue()) {
+                out.append(cm.group(1)).append(key).append('=').append(expected).append(cm.group(4));
+                fixed++;
+            } else {
+                out.append(cm.group());
+            }
+            last = cm.end();
+        }
+        out.append(slice, last, slice.length());
+        return fixed;
     }
 
     private static Path resolveClasspathBaseDir(Path repoRoot, Path realRoot) {
@@ -159,8 +222,9 @@ public class IndexGuardrailTest {
         if (url != null && "file".equalsIgnoreCase(url.getProtocol())) {
             try {
                 Path cpFile = Paths.get(url.toURI()).toAbsolutePath().normalize();
-                if (!Files.isSymbolicLink(cpFile) && isWithinRoot(cpFile, repoRoot)
-                        && isWithinRoot(cpFile.toRealPath(), realRoot) && cpFile.getParent() != null) {
+                if (!Files.isSymbolicLink(cpFile) && GuardrailSupport.isWithinRoot(cpFile, repoRoot)
+                        && GuardrailSupport.isWithinRoot(cpFile.toRealPath(), realRoot)
+                        && cpFile.getParent() != null) {
                     return cpFile.getParent();
                 }
             } catch (URISyntaxException | InvalidPathException | IOException ex) {
@@ -173,11 +237,11 @@ public class IndexGuardrailTest {
     private static boolean isValidTarget(Path repoRoot, Path realRoot, Path candidate, boolean requireNonBlankFile) {
         try {
             Path norm = candidate.toAbsolutePath().normalize();
-            if (!isWithinRoot(norm, repoRoot) || !Files.exists(norm)) {
+            if (!GuardrailSupport.isWithinRoot(norm, repoRoot) || !Files.exists(norm)) {
                 return false;
             }
             Path real = norm.toRealPath();
-            if (!isWithinRoot(real, realRoot)) {
+            if (!GuardrailSupport.isWithinRoot(real, realRoot)) {
                 return false;
             }
             if (!requireNonBlankFile) {
@@ -188,16 +252,6 @@ public class IndexGuardrailTest {
         } catch (InvalidPathException | IOException ex) {
             return false;
         }
-    }
-
-    private static boolean isWithinRoot(Path candidate, Path root) {
-        String c = candidate.toAbsolutePath().normalize().toString().replace('\\', '/');
-        String r = root.toAbsolutePath().normalize().toString().replace('\\', '/');
-        if (IS_WINDOWS) {
-            c = c.toLowerCase(Locale.ROOT);
-            r = r.toLowerCase(Locale.ROOT);
-        }
-        return c.equals(r) || c.startsWith(r.endsWith("/") ? r : r + "/");
     }
 
     private static List<String> extractLinkTargets(String line) {
@@ -315,23 +369,6 @@ public class IndexGuardrailTest {
         return count >= minLen && trimmed.substring(count).trim().isEmpty();
     }
 
-    private static Path findRepoRoot() {
-        Path cur = Paths.get("").toAbsolutePath().normalize();
-        Path fallback = cur;
-        while (cur != null) {
-            if (Files.exists(cur.resolve(".git"))) {
-                return cur;
-            }
-            if (Files.exists(cur.resolve("pom.xml")) || Files.exists(cur.resolve("build.gradle"))
-                    || Files.exists(cur.resolve("build.gradle.kts")) || Files.exists(cur.resolve("settings.gradle"))
-                    || Files.exists(cur.resolve("settings.gradle.kts"))) {
-                fallback = cur;
-            }
-            cur = cur.getParent();
-        }
-        return fallback;
-    }
-
     private static Path resolveIndexFile(Path root) {
         Path cwd = Paths.get("").toAbsolutePath().normalize();
         for (Path p : Arrays.asList(
@@ -340,7 +377,8 @@ public class IndexGuardrailTest {
                 root.resolve("src").resolve("test").resolve("resources").resolve("engineering-index.md"),
                 cwd.resolve("scripts").resolve("guardrails").resolve("engineering-index.md"),
                 root.resolve("scripts").resolve("guardrails").resolve("engineering-index.md"))) {
-            if (Files.exists(p) && Files.isRegularFile(p)) {
+            if (Files.exists(p, LinkOption.NOFOLLOW_LINKS)
+                    && (Files.isSymbolicLink(p) || Files.isRegularFile(p))) {
                 return p;
             }
         }

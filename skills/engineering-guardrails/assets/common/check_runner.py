@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-# @guardrails-version 2.0
+# @guardrails-version 3.0.0
+# @guardrails-managed
 """Zero-dependency guardrail runner & helpers for Python >= 3.8 (`scripts/guardrails/check_runner.py`)."""
 
+import json
 import os
 import re
 import shutil
@@ -13,7 +15,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import unquote
 
 CHECK_FILE_RE = re.compile(r"^check[-_].+\.py$")
@@ -58,10 +60,7 @@ def normalize_path(file_path: Union[str, Path]) -> str:
 def split_lines(raw: str) -> List[str]:
     if not raw:
         return []
-    if raw.endswith("\r\n"):
-        raw = raw[:-2]
-    elif raw.endswith("\n"):
-        raw = raw[:-1]
+    raw = raw[:-2] if raw.endswith("\r\n") else (raw[:-1] if raw.endswith("\n") else raw)
     return re.split(r"\r?\n", raw)
 
 
@@ -101,6 +100,20 @@ def find_git_root(start_dir: Union[str, Path], fallback_root: Optional[Union[str
             return Path(os.path.abspath(str(target)))
         cur = cur.parent
     return cur
+
+
+def read_manifest(security_root: Optional[Union[str, Path]]) -> Dict[str, Any]:
+    if not security_root:
+        return {}
+    try:
+        root = Path(os.path.abspath(str(security_root)))
+        p = root / ".guardrails" / "manifest.json"
+        if p.is_symlink() or not is_within_root(p.resolve(), root.resolve()):
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _update_fence(trimmed: str, fence: Optional[Tuple[str, int]]) -> Optional[Tuple[str, int]]:
@@ -225,17 +238,10 @@ class RatchetResult:
 
 
 def verify_index_markdown(
-    security_root: Union[str, Path],
-    index_file: Union[str, Path],
-    counts_map: Optional[Dict[str, int]] = None,
+    security_root: Union[str, Path], index_file: Union[str, Path], counts_map: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Violation], int]:
-    norm_root = Path(os.path.abspath(str(security_root)))
-    norm_idx = Path(os.path.abspath(str(index_file)))
-    rel_idx = (
-        normalize_path(os.path.relpath(str(norm_idx), str(norm_root)))
-        if is_within_root(norm_idx, norm_root)
-        else norm_idx.name
-    )
+    norm_root, norm_idx = Path(os.path.abspath(str(security_root))), Path(os.path.abspath(str(index_file)))
+    rel_idx = normalize_path(os.path.relpath(str(norm_idx), str(norm_root))) if is_within_root(norm_idx, norm_root) else norm_idx.name
     if not norm_idx.is_file():
         return [Violation("index-exists", rel_idx, 1, "missing", "Engineering index missing", "Create index file")], 0
     real_root, real_idx = norm_root.resolve(), norm_idx.resolve()
@@ -246,9 +252,7 @@ def verify_index_markdown(
     violations: List[Violation] = []
     checked, fence, fence_start = 0, None, 0
     if len(lines) > 120:
-        violations.append(
-            Violation("index-line-budget", rel_idx, len(lines), "budget", f"Index has {len(lines)} lines", "Trim <= 120")
-        )
+        violations.append(Violation("index-line-budget", rel_idx, len(lines), "budget", f"Index has {len(lines)} lines", "Trim <= 120"))
     for ln, raw_line in enumerate(lines, start=1):
         next_fence = _update_fence(raw_line.strip(), fence)
         if fence is None and next_fence is not None:
@@ -264,18 +268,11 @@ def verify_index_markdown(
             try:
                 res = Path(os.path.abspath(str(norm_root / rel)))
                 real_res = res.resolve()
-                ok = (
-                    is_within_root(res, norm_root)
-                    and res.is_file()
-                    and is_within_root(real_res, real_root)
-                    and real_res.read_bytes().strip() != b""
-                )
+                ok = is_within_root(res, norm_root) and res.is_file() and is_within_root(real_res, real_root) and real_res.read_bytes().strip() != b""
             except OSError:
                 ok = False
             if not ok:
-                violations.append(
-                    Violation("index-golden-path", rel_idx, ln, f"gp:{rel}", f"Golden path invalid: {rel}", "Fix path")
-                )
+                violations.append(Violation("index-golden-path", rel_idx, ln, f"gp:{rel}", f"Golden path invalid: {rel}", "Fix path"))
         for raw_t in _extract_links(cleaned):
             target = _clean_target(raw_t)
             if not target:
@@ -288,27 +285,18 @@ def verify_index_markdown(
             except OSError:
                 ok = False
             if not ok:
-                msg = f"Broken or escaped link: {raw_t.strip()}"
-                violations.append(Violation("index-broken-link", rel_idx, ln, f"link:{target}", msg, "Fix relative link"))
+                violations.append(Violation("index-broken-link", rel_idx, ln, f"link:{target}", f"Broken or escaped link: {raw_t.strip()}", "Fix relative link"))
         if counts_map is not None:
             for cm in COUNTER_RE.finditer(cleaned):
                 checked, key, declared = checked + 1, cm.group(1), int(cm.group(2))
                 if key not in counts_map:
-                    msg = f"Unknown GUARDRAIL counter '{key}'"
-                    violations.append(Violation("index-unknown-counter", rel_idx, ln, f"cnt:{key}", msg, "Register key"))
+                    violations.append(Violation("index-unknown-counter", rel_idx, ln, f"cnt:{key}", f"Unknown GUARDRAIL counter '{key}'", "Register key"))
                 elif declared != counts_map[key]:
-                    msg = f"Counter '{key}' is {declared}, actual {counts_map[key]}"
-                    violations.append(
-                        Violation("index-counter-drift", rel_idx, ln, f"cnt:{key}", msg, f"Set {key}={counts_map[key]}")
-                    )
+                    violations.append(Violation("index-counter-drift", rel_idx, ln, f"cnt:{key}", f"Counter '{key}' is {declared}, actual {counts_map[key]}", f"Set {key}={counts_map[key]}"))
     if fence is not None:
-        violations.append(
-            Violation("index-unclosed-fence", rel_idx, fence_start, "fence", f"Unclosed fence line {fence_start}", "Close fence")
-        )
+        violations.append(Violation("index-unclosed-fence", rel_idx, fence_start, "fence", f"Unclosed fence line {fence_start}", "Close fence"))
     if checked == 0 and not violations:
-        violations.append(
-            Violation("index-empty-checks", rel_idx, 1, "empty", "Index has 0 verifiable items", "Add links/golden-path")
-        )
+        violations.append(Violation("index-empty-checks", rel_idx, 1, "empty", "Index has 0 verifiable items", "Add links/golden-path"))
     return violations, checked
 
 
@@ -356,6 +344,8 @@ class CliOptions:
     self_test: bool = False
     update_baseline: bool = False
     prune_resolved: bool = False
+    fix: bool = False
+    warn: bool = False
     only: Optional[str] = None
     checks_dir: Optional[Path] = None
 
@@ -374,6 +364,10 @@ def parse_cli_args(
             opts.update_baseline = True
         elif a == "--prune-resolved" and allow_baseline_flags:
             opts.prune_resolved = True
+        elif a == "--fix" and allow_baseline_flags:
+            opts.fix = True
+        elif a == "--warn" and allow_runner_flags:
+            opts.warn = True
         elif a == "--only" and allow_runner_flags:
             i += 1
             if i >= len(argv):
@@ -391,9 +385,7 @@ def parse_cli_args(
 
 
 def discover_checks(
-    checks_dir: Path,
-    only_filter: Optional[str] = None,
-    security_root: Optional[Path] = None,
+    checks_dir: Path, only_filter: Optional[str] = None, security_root: Optional[Path] = None,
 ) -> List[Path]:
     if not checks_dir.exists():
         return []
@@ -404,15 +396,12 @@ def discover_checks(
     real_dir = checks_dir.resolve()
     if security_root is not None and not is_within_root(real_dir, security_root.resolve()):
         raise ValueError(f"Checks directory escapes root: {normalize_path(checks_dir)}")
-    return sorted(
-        [
-            e for e in checks_dir.iterdir()
-            if not e.is_symlink() and e.is_file() and is_within_root(e.resolve(), real_dir)
-            and not e.name.startswith(("_", ".")) and CHECK_FILE_RE.match(e.name)
-            and (only_filter is None or only_filter in e.name)
-        ],
-        key=lambda p: p.name,
-    )
+    return sorted([
+        e for e in checks_dir.iterdir()
+        if not e.is_symlink() and e.is_file() and is_within_root(e.resolve(), real_dir)
+        and not e.name.startswith(("_", ".")) and CHECK_FILE_RE.match(e.name)
+        and (only_filter is None or only_filter in e.name)
+    ], key=lambda p: p.name)
 
 
 def run_checks(
@@ -466,29 +455,23 @@ def run_checks(
 def _run_internal_self_test(runner_dir: Path) -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-runner-py-"))
     try:
-        oa = "sk" + "-proj-" + "0" * 20
-        st = "sk" + "_live_" + "1" * 24
-        gg = "AIza" + "Sy" + "2" * 33
-        gh = "github" + "_pat_" + "3" * 20
-        aw = "ASIA" + "4" * 16
-        jw = "eyJ" + "hbGciOiJIUzI1NiJ9.payload123.sig456"
+        oa, st = "sk" + "-proj-" + "0" * 20, "sk" + "_live_" + "1" * 24
+        gg, gh = "AIza" + "Sy" + "2" * 33, "github" + "_pat_" + "3" * 20
+        aw, jw = "ASIA" + "4" * 16, "eyJ" + "hbGciOiJIUzI1NiJ9.payload123.sig456"
         hdr, ftr = "-----BEGIN ", "-----END "
         sample = "\n".join([
             'db_password="my secret pass"', "api_key: 'x y'", '{"secret": "k1,k2"}',
             '{"password": "my \\"secret\\" pass"}', "SIGNING_KEY=topsecretvalue123",
-            f"Authorization: Bearer {jw}", f"openai={oa}",
-            f"stripe={st}", f"gkey={gg}",
-            f"gh={gh}", f"aws={aw}",
+            f"Authorization: Bearer {jw}", f"openai={oa}", f"stripe={st}", f"gkey={gg}", f"gh={gh}", f"aws={aw}",
             "url=mysql://root:s3cr3t@localhost/app", "url2=postgres://user:p@ssw0rd@db.example.com/app",
             f"{hdr}RSA PRIVATE KEY-----\nMIIEow\n{ftr}RSA PRIVATE KEY-----",
             f"{hdr}PGP PRIVATE KEY BLOCK-----\npgpBodyData\n{ftr}PGP PRIVATE KEY BLOCK-----",
         ])
         red = redact_secrets(sample)
-        leaks = (
+        for leak in (
             "my secret pass", "x y", "k1,k2", '\\"secret\\"', "topsecretvalue123", "payload123",
             oa, st, gg, gh, aw, "s3cr3t", "p@ssw0rd", "MIIEow", "pgpBodyData",
-        )
-        for leak in leaks:
+        ):
             if leak in red:
                 raise AssertionError(f"Redaction leaked: {leak}")
         if "@db.example.com/app" not in red:
@@ -526,6 +509,18 @@ def _run_internal_self_test(runner_dir: Path) -> int:
             raise AssertionError("Unknown counter should fail")
         if find_git_root(repo / "docs", repo) != Path(os.path.abspath(str(repo))):
             raise AssertionError("find_git_root fallback failed")
+        if read_manifest(repo) != {}:
+            raise AssertionError("Missing manifest must return {}")
+        (repo / ".guardrails").mkdir(parents=True, exist_ok=True)
+        (repo / ".guardrails" / "manifest.json").write_text("{bad", encoding="utf-8")
+        if read_manifest(repo) != {}:
+            raise AssertionError("Invalid manifest must return {}")
+        (repo / ".guardrails" / "manifest.json").write_text('{"mode":"warn"}', encoding="utf-8")
+        if read_manifest(repo).get("mode") != "warn":
+            raise AssertionError("Valid manifest read failed")
+        cli = parse_cli_args(["--fix", "--warn"])
+        if not cli.fix or not cli.warn:
+            raise AssertionError("CLI --fix/--warn parse failed")
         checks_dir = tmp_dir / "checks"
         checks_dir.mkdir()
         (checks_dir / "check_pass.py").write_text("print('[PASS] ok')\n", encoding="utf-8")
@@ -548,7 +543,8 @@ def main() -> int:
         return 2
     runner_dir = Path(__file__).resolve().parent
     checks_dir = opts.checks_dir if opts.checks_dir is not None else runner_dir / "checks"
-    security_root = None if opts.checks_dir is not None else find_git_root(runner_dir, runner_dir.parent.parent)
+    default_root = find_git_root(runner_dir, runner_dir.parent.parent)
+    security_root = None if opts.checks_dir is not None else default_root
     try:
         if opts.self_test:
             if _run_internal_self_test(runner_dir) != 0:
@@ -574,10 +570,14 @@ def main() -> int:
         fwd = (
             (["--update-baseline"] if opts.update_baseline else [])
             + (["--prune-resolved"] if opts.prune_resolved else [])
+            + (["--fix"] if opts.fix else [])
         )
         code, _ = run_checks(checks, fwd, runner_dir)
         if code == 0:
             print(f"[PASS] check_runner.py ({len(checks)} check(s) passed)")
+        elif code == 1 and (opts.warn or read_manifest(security_root or default_root).get("mode") == "warn"):
+            print("[WARN] guardrails running in warn mode (violations reported, exit 0)")
+            return 0
         return code
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

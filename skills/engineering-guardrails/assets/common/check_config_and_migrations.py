@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""@guardrails-version 2.0
-Zero-dependency config secret & migration integrity guardrail (`scripts/guardrails/checks/check_config_and_migrations.py`).
+# @guardrails-version 3.0.0
+# @guardrails-managed
+"""Zero-dependency config secret & migration integrity guardrail (`scripts/guardrails/checks/check_config_and_migrations.py`).
 
 Works both via `check_runner.py` and directly (`python checks/check_config_and_migrations.py`).
 """
@@ -867,10 +868,62 @@ def _check_archived_or_destructive(
                 bad_line,
                 f"{destructive_anchor_prefix}:{rel_sec}",
                 f"Unapproved destructive operation in {destructive_label} '{rel_sec}'",
-                "Add `# guardrail-allow: destructive-ddl` if intentional",
+                "Add `# guardrail-allow: destructive-ddl` if intentional, then Run: python scripts/guardrails/check_runner.py --fix",
             )
         )
     return rel_sec
+
+
+def fix_migration_manifest(
+    project_root: Path,
+    security_root: Optional[Path] = None,
+    guardrails_dir: Optional[Path] = None,
+) -> int:
+    """Append LF-normalized SHA-256 checksums for new safe unarchived migrations without altering existing entries."""
+    sec_root = security_root if security_root is not None else project_root
+    g_dir = guardrails_dir if guardrails_dir is not None else GUARDRAILS_DIR
+    manifest_path = g_dir / "baselines" / "migrations.checksums.txt"
+    existing_manifest = _load_migration_manifest(manifest_path)
+    real_root = sec_root.resolve()
+    alembic_dirs, django_dirs = _discover_migration_dirs(project_root, real_root)
+    new_entries: List[str] = []
+
+    for versions_dir in alembic_dirs:
+        for mig in sorted(versions_dir.iterdir(), key=lambda p: p.name):
+            if mig.name == "__init__.py" or mig.suffix != ".py" or not _is_safe_file(mig, real_root):
+                continue
+            rel_sec = normalize_path(os.path.relpath(str(mig), str(sec_root)))
+            rel_proj = normalize_path(os.path.relpath(str(mig), str(project_root)))
+            if rel_sec in existing_manifest or rel_proj in existing_manifest:
+                continue
+            raw_text = mig.read_text(encoding="utf-8", errors="replace")
+            if _find_destructive_ddl_line(raw_text, is_alembic=True) is not None:
+                continue
+            new_entries.append(f"{rel_sec}={_sha256_lf_normalized(mig)}")
+
+    for mig_dir in django_dirs:
+        for mig in sorted(mig_dir.iterdir(), key=lambda p: p.name):
+            if not DJANGO_MIG_RE.match(mig.name) or not _is_safe_file(mig, real_root):
+                continue
+            rel_sec = normalize_path(os.path.relpath(str(mig), str(sec_root)))
+            rel_proj = normalize_path(os.path.relpath(str(mig), str(project_root)))
+            if rel_sec in existing_manifest or rel_proj in existing_manifest:
+                continue
+            raw_text = mig.read_text(encoding="utf-8", errors="replace")
+            if _find_destructive_ddl_line(raw_text, is_alembic=False) is not None:
+                continue
+            new_entries.append(f"{rel_sec}={_sha256_lf_normalized(mig)}")
+
+    if not new_entries:
+        return 0
+    new_entries.sort()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_bytes = manifest_path.read_bytes() if manifest_path.exists() else b""
+    prefix = b"\n" if existing_bytes and not existing_bytes.endswith((b"\n", b"\r")) else b""
+    payload = ("\n".join(new_entries) + "\n").encode("utf-8")
+    with manifest_path.open("ab") as fh:
+        fh.write(prefix + payload)
+    return len(new_entries)
 
 
 def bootstrap_migration_manifest(
@@ -1039,7 +1092,7 @@ def scan_config_and_migrations(
                     1,
                     f"mig-deleted:{archived}",
                     f"Archived migration deleted: {archived}",
-                    "Restore archived migration or update migrations.checksums.txt",
+                    "Restore archived migration or update migrations.checksums.txt; Run: python scripts/guardrails/check_runner.py --fix",
                 )
             )
 
@@ -1307,6 +1360,30 @@ def run_self_test() -> int:
         if scan_config_and_migrations(empty_dir, empty_dir, empty_dir)[1] != 0:
             raise AssertionError("Expected 0 checked items on empty repo")
 
+        # --fix appends new safe unarchived migration checksums without altering existing entries
+        fix_repo = tmp_dir / "fix_repo"
+        fix_ver = fix_repo / "alembic" / "versions"
+        fix_ver.mkdir(parents=True)
+        fix_g = fix_repo / "scripts" / "guardrails"
+        (fix_g / "baselines").mkdir(parents=True)
+        (fix_ver / "0001_init.py").write_text('revision = "0001"\ndown_revision = None\n', encoding="utf-8")
+        new_lf = 'revision = "0002"\ndown_revision = "0001"\n'
+        (fix_ver / "0002_new.py").write_bytes(new_lf.replace("\n", "\r\n").encode("utf-8"))
+        (fix_ver / "0003_bad.py").write_text('revision = "0003"\ndown_revision = "0002"\nop.drop_table("x")\n', encoding="utf-8")
+        manifest_file = fix_g / "baselines" / "migrations.checksums.txt"
+        existing_header = "# keep-comment\nalembic/versions/0001_init.py=frozen_existing_hash\n"
+        manifest_file.write_bytes(existing_header.encode("utf-8"))
+        if fix_migration_manifest(fix_repo, fix_repo, fix_g) != 1:
+            raise AssertionError("fix_migration_manifest should append exactly 1 new safe migration")
+        after_fix = manifest_file.read_text(encoding="utf-8")
+        expected_new_sha = hashlib.sha256(new_lf.encode("utf-8")).hexdigest()
+        if not after_fix.startswith(existing_header) or f"alembic/versions/0002_new.py={expected_new_sha}" not in after_fix:
+            raise AssertionError(f"fix_migration_manifest altered existing entries or missed new checksum: {after_fix}")
+        if "0003_bad.py" in after_fix:
+            raise AssertionError("fix_migration_manifest must not archive unapproved destructive migration")
+        if not parse_cli_args(["--fix"], allow_runner_flags=False, allow_baseline_flags=True).fix:
+            raise AssertionError("parse_cli_args should accept --fix")
+
         print(f"[PASS] {UNIT_NAME} self-test OK")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -1335,9 +1412,20 @@ def main() -> int:
         ratchet.write_baseline(violations)
         print(f"[PASS] {UNIT_NAME} baseline updated ({len(violations)} entries)")
         return 0
-    if opts.prune_resolved:
+    if opts.fix:
+        pruned = ratchet.prune_resolved(violations)
+        added_migs = fix_migration_manifest(project_root, security_root, GUARDRAILS_DIR)
+        if pruned > 0 or added_migs > 0:
+            parts: List[str] = []
+            if pruned > 0:
+                parts.append(f"pruned {pruned} resolved baseline entry(s)")
+            if added_migs > 0:
+                parts.append(f"appended {added_migs} migration checksum(s)")
+            print(f"[FIXED] {', '.join(parts)}")
+            violations, checked = scan_config_and_migrations(project_root, security_root, GUARDRAILS_DIR)
+    elif opts.prune_resolved:
         ratchet.prune_resolved(violations)
-    if checked == 0 and not opts.prune_resolved:
+    if checked == 0 and not opts.prune_resolved and not opts.fix:
         print("[ERROR] check_config_and_migrations matched 0 config or migration files", file=sys.stderr)
         return 2
 

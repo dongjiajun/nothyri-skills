@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { renderJavaTemplate } from '../assets/tools/guardrails.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..');
@@ -287,44 +288,84 @@ function writeJavaStubs(srcRoot) {
 }
 
 function checkJavaTemplates() {
-  const indexTplPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'IndexGuardrailTest.java.tpl');
-  const archPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'ArchitectureGuardrailTest.java.tpl');
-  const repoTplPath = path.join(REPO_ROOT, 'assets', 'java-microservice', 'RepoGuardrailTest.java.tpl');
+  const javaDir = path.join(REPO_ROOT, 'assets', 'java-microservice');
+  const retiredRepoTpl = path.join(javaDir, 'RepoGuardrailTest.java.tpl');
+  if (fs.existsSync(retiredRepoTpl)) {
+    throw new Error('Retired RepoGuardrailTest.java.tpl must not exist in assets/java-microservice/');
+  }
 
-  for (const [tplPath, name] of [
-    [indexTplPath, 'IndexGuardrailTest.java.tpl'],
-    [archPath, 'ArchitectureGuardrailTest.java.tpl'],
-    [repoTplPath, 'RepoGuardrailTest.java.tpl'],
-  ]) {
+  const tplSpecs = [
+    ['GuardrailSupport.java.tpl', 'GuardrailSupport.java'],
+    ['IndexGuardrailTest.java.tpl', 'IndexGuardrailTest.java'],
+    ['ConfigSecretGuardrailTest.java.tpl', 'ConfigSecretGuardrailTest.java'],
+    ['MigrationGuardrailTest.java.tpl', 'MigrationGuardrailTest.java'],
+    ['ArchitectureGuardrailTest.java.tpl', 'ArchitectureGuardrailTest.java'],
+  ];
+
+  const tplContents = new Map();
+  for (const [tplName] of tplSpecs) {
+    const tplPath = path.join(javaDir, tplName);
+    if (!fs.existsSync(tplPath)) throw new Error(`Missing Java template: ${tplName}`);
     const raw = fs.readFileSync(tplPath, 'utf8');
     if (/\bimport\s+java\.net\.http\./.test(raw) || raw.includes('Files.readString(')) {
-      throw new Error(`${name} imports JDK 11+ only API (breaks JDK 8 compatibility)`);
+      throw new Error(`${tplName} imports JDK 11+ only API (breaks JDK 8 compatibility)`);
+    }
+    if (!raw.includes('@guardrails-version 3.0.0') || !raw.includes('@guardrails-managed')) {
+      throw new Error(`${tplName} missing @guardrails-version 3.0.0 or @guardrails-managed`);
     }
     splitLines(raw).forEach((l, i) => {
-      if (l.length > MAX_CODE_LINE_LEN) throw new Error(`${name}:${i + 1} exceeds ${MAX_CODE_LINE_LEN} chars (${l.length})`);
+      if (l.length > MAX_CODE_LINE_LEN) throw new Error(`${tplName}:${i + 1} exceeds ${MAX_CODE_LINE_LEN} chars (${l.length})`);
     });
+    tplContents.set(tplName, raw);
   }
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-javac-v3-'));
   try {
     const srcRoot = path.join(tmp, 'src');
     const guardDir = path.join(srcRoot, 'com', 'example', 'guardrails');
+    const strippedRoot = path.join(tmp, 'src-stripped');
+    const strippedGuardDir = path.join(strippedRoot, 'com', 'example', 'guardrails');
     const out8 = path.join(tmp, 'out8');
     const out11 = path.join(tmp, 'out11');
-    fs.mkdirSync(guardDir, { recursive: true });
-    fs.mkdirSync(out8, { recursive: true });
-    fs.mkdirSync(out11, { recursive: true });
+    const out8Stripped = path.join(tmp, 'out8-stripped');
+    const out11Stripped = path.join(tmp, 'out11-stripped');
+    for (const d of [guardDir, strippedGuardDir, out8, out11, out8Stripped, out11Stripped]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
     const stubFiles = writeJavaStubs(srcRoot);
+    const strippedStubFiles = writeJavaStubs(strippedRoot);
 
-    const indexFile = path.join(guardDir, 'IndexGuardrailTest.java');
-    const archFile = path.join(guardDir, 'ArchitectureGuardrailTest.java');
-    const repoFile = path.join(guardDir, 'RepoGuardrailTest.java');
+    const unstrippedFiles = [];
+    const strippedFiles = [];
+    for (const [tplName, outName] of tplSpecs) {
+      const raw = tplContents.get(tplName);
+      const unstripped = renderJavaTemplate(raw, {
+        rootPackage: 'com.example',
+        features: { feign: true, dubbo: true, grpc: true, httpExchange: true },
+      });
+      const stripped = renderJavaTemplate(raw, {
+        rootPackage: 'com.example',
+        features: { feign: false, dubbo: false, grpc: false, httpExchange: false },
+      });
+      if (tplName === 'ArchitectureGuardrailTest.java.tpl') {
+        for (const forbidden of ['JavaField', 'FeignClient', 'DubboService', 'GrpcService', 'isHttpExchangeAnnotated']) {
+          if (stripped.includes(forbidden)) {
+            throw new Error(`Monolith-stripped ArchitectureGuardrailTest.java still contains ${forbidden}`);
+          }
+        }
+      }
+      const unstrippedDest = path.join(guardDir, outName);
+      const strippedDest = path.join(strippedGuardDir, outName);
+      fs.writeFileSync(unstrippedDest, unstripped, 'utf8');
+      fs.writeFileSync(strippedDest, stripped, 'utf8');
+      unstrippedFiles.push(unstrippedDest);
+      strippedFiles.push(strippedDest);
+    }
+
     const indexHarnessFile = path.join(guardDir, 'IndexGuardrailBehavioralTest.java');
-    const harnessFile = path.join(guardDir, 'RepoGuardrailBehavioralTest.java');
+    const configHarnessFile = path.join(guardDir, 'ConfigSecretGuardrailBehavioralTest.java');
+    const migrationHarnessFile = path.join(guardDir, 'MigrationGuardrailBehavioralTest.java');
     const archHarnessFile = path.join(guardDir, 'ArchitectureGuardrailBehavioralTest.java');
-    fs.writeFileSync(indexFile, fs.readFileSync(indexTplPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
-    fs.writeFileSync(archFile, fs.readFileSync(archPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
-    fs.writeFileSync(repoFile, fs.readFileSync(repoTplPath, 'utf8').replaceAll('{{ROOT_PACKAGE}}', 'com.example'), 'utf8');
     fs.writeFileSync(
       indexHarnessFile,
       [
@@ -338,18 +379,24 @@ function checkJavaTemplates() {
       'utf8',
     );
     fs.writeFileSync(
-      harnessFile,
+      configHarnessFile,
       [
         'package com.example.guardrails;',
-        'public class RepoGuardrailBehavioralTest {',
+        'public class ConfigSecretGuardrailBehavioralTest {',
         '  public static void main(String[] args) throws Exception {',
-        '    RepoGuardrailTest t = new RepoGuardrailTest();',
-        '    switch (args[0]) {',
-        '      case "index": t.engineeringIndexMustStayValid(); break;',
-        '      case "config": t.configFilesMustNotContainPlaintextSecrets(); break;',
-        '      case "flyway": t.flywayMigrationsMustStayImmutable(); break;',
-        '      default: throw new IllegalArgumentException(args[0]);',
-        '    }',
+        '    new ConfigSecretGuardrailTest().configFilesMustNotContainPlaintextSecrets();',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      migrationHarnessFile,
+      [
+        'package com.example.guardrails;',
+        'public class MigrationGuardrailBehavioralTest {',
+        '  public static void main(String[] args) throws Exception {',
+        '    new MigrationGuardrailTest().flywayMigrationsMustStayImmutable();',
         '  }',
         '}',
       ].join('\n') + '\n',
@@ -459,6 +506,16 @@ function checkJavaTemplates() {
         '    return ev.messages;',
         '  }',
         '  public static void main(String[] args) throws Exception {',
+        '    if (args.length > 0 && "warn-check".equals(args[0])) {',
+        '      Method checkRule = ArchitectureGuardrailTest.class.getDeclaredMethod(',
+        '        "checkRule", ArchRule.class, JavaClasses.class);',
+        '      checkRule.setAccessible(true);',
+        '      ArchRule failingRule = new ArchRule() {',
+        '        @Override public void check(JavaClasses classes) { throw new AssertionError("synthetic arch violation"); }',
+        '      };',
+        '      checkRule.invoke(null, failingRule, new JavaClasses() {});',
+        '      return;',
+        '    }',
         '    ArchCondition<JavaMethod> cond = loadCondition();',
         '    DescribedPredicate<JavaMethod> txPred = loadTxPredicate();',
         '    final String SPRING_TX = "org.springframework.transaction.annotation.Transactional";',
@@ -557,41 +614,77 @@ function checkJavaTemplates() {
       'utf8',
     );
 
-    const allJava = [...stubFiles, indexFile, archFile, repoFile, indexHarnessFile, harnessFile, archHarnessFile];
+    const allUnstrippedJava = [
+      ...stubFiles, ...unstrippedFiles, indexHarnessFile, configHarnessFile, migrationHarnessFile, archHarnessFile,
+    ];
+    const allStrippedJava = [...strippedStubFiles, ...strippedFiles];
     runSubprocess(
       'javac',
-      ['--release', '8', '-Xlint:all,-options', '-Werror', '-encoding', 'UTF-8', '-d', out8, ...allJava],
+      ['--release', '8', '-Xlint:all,-options', '-Werror', '-encoding', 'UTF-8', '-d', out8, ...allUnstrippedJava],
       tmp,
-      'javac --release 8 (all 3 Java templates)',
+      'javac --release 8 (5 unstripped Java templates)',
     );
-    console.log('[PASS] All 3 Java templates compiled cleanly (--release 8 -Xlint:all,-options -Werror)');
+    runSubprocess(
+      'javac',
+      ['--release', '8', '-Xlint:all,-options', '-Werror', '-encoding', 'UTF-8', '-d', out8Stripped, ...allStrippedJava],
+      tmp,
+      'javac --release 8 (5 monolith-stripped Java templates)',
+    );
+    console.log('[PASS] All 5 Java templates (unstripped + monolith-stripped) compiled cleanly (--release 8)');
 
     runSubprocess(
       'javac',
-      ['--release', '11', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', out11, ...allJava],
+      ['--release', '11', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', out11, ...allUnstrippedJava],
       tmp,
-      'javac --release 11 (all 3 Java templates)',
+      'javac --release 11 (5 unstripped Java templates)',
     );
-    console.log('[PASS] All 3 Java templates compiled cleanly (--release 11 -Xlint:all -Werror)');
+    runSubprocess(
+      'javac',
+      ['--release', '11', '-Xlint:all', '-Werror', '-encoding', 'UTF-8', '-d', out11Stripped, ...allStrippedJava],
+      tmp,
+      'javac --release 11 (5 monolith-stripped Java templates)',
+    );
+    console.log('[PASS] All 5 Java templates (unstripped + monolith-stripped) compiled cleanly (--release 11)');
 
     runSubprocess('java', ['-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest'], tmp, 'java ArchitectureGuardrailBehavioralTest');
-    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (@Transactional NOT_SUPPORTED/NEVER, @GetExchange, 1/2/3/4-hop, cycles)');
+    const archEnforceFail = runSubprocess(
+      'java',
+      ['-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest', 'warn-check'],
+      tmp,
+      'java Arch enforce check',
+      null,
+      false,
+    );
+    if (archEnforceFail.status === 0) throw new Error('Expected ArchitectureGuardrailTest checkRule to fail in enforce mode');
+    const archWarnRes = runSubprocess(
+      'java',
+      ['-Dguardrails.mode=warn', '-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest', 'warn-check'],
+      tmp,
+      'java Arch warn check',
+    );
+    if (!`${archWarnRes.stdout}${archWarnRes.stderr}`.includes('[WARN]')) {
+      throw new Error(`Expected [WARN] in ArchitectureGuardrailTest warn mode: ${archWarnRes.stdout}`);
+    }
+    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (@Transactional NOT_SUPPORTED/NEVER, @GetExchange, 1/2/3/4-hop, cycles, warn mode)');
 
     runJavaBehavioralSuite(tmp, out11);
-    console.log('[PASS] RepoGuardrailTest + IndexGuardrailTest behavioral suite verified');
+    console.log('[PASS] Modular Java behavioral suite (Index, ConfigSecret, Migration, --fix, --warn) verified');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
 function runJavaBehavioralSuite(sandbox, outDir) {
-  const runCase = (repoDir, mode, expectPass) => {
-    const cls = mode === 'lite-index'
-      ? 'com.example.guardrails.IndexGuardrailBehavioralTest'
-      : 'com.example.guardrails.RepoGuardrailBehavioralTest';
-    const args = mode === 'lite-index' ? ['-cp', outDir, cls] : ['-cp', outDir, cls, mode];
-    const res = runSubprocess('java', args, repoDir, `java ${mode}`, null, false);
-    if (expectPass && res.status !== 0) throw new Error(`Expected PASS for ${mode} in ${repoDir}:\n${res.stderr}`);
+  const runCase = (repoDir, mode, expectPass, jvmProps = []) => {
+    const classByMode = {
+      index: 'com.example.guardrails.IndexGuardrailBehavioralTest',
+      config: 'com.example.guardrails.ConfigSecretGuardrailBehavioralTest',
+      migration: 'com.example.guardrails.MigrationGuardrailBehavioralTest',
+    };
+    const cls = classByMode[mode];
+    if (!cls) throw new Error(`Unknown Java behavioral mode: ${mode}`);
+    const res = runSubprocess('java', [...jvmProps, '-cp', outDir, cls], repoDir, `java ${mode}`, null, false);
+    if (expectPass && res.status !== 0) throw new Error(`Expected PASS for ${mode} in ${repoDir}:\n${res.stdout}\n${res.stderr}`);
     if (!expectPass && res.status === 0) throw new Error(`Expected FAIL for ${mode} in ${repoDir}`);
     return `${res.stdout || ''}\n${res.stderr || ''}`;
   };
@@ -667,9 +760,8 @@ function runJavaBehavioralSuite(sandbox, outDir) {
     'utf8',
   );
   runCase(validRepo, 'index', true);
-  runCase(validRepo, 'lite-index', true);
   runCase(validRepo, 'config', true);
-  runCase(validRepo, 'flyway', true);
+  runCase(validRepo, 'migration', true);
 
   // Scenario B: config plaintext + numeric password + oauth.provider-secret + JDBC ?password= + flow [{password:...}] + allowlist scope check
   fs.appendFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'application-dev.yml'), '  redis:\n    password: redis_leak_val\n', 'utf8');
@@ -722,22 +814,89 @@ function runJavaBehavioralSuite(sandbox, outDir) {
     if (!secOut.includes(expectedKey)) throw new Error(`Java config check missed expected key '${expectedKey}': ${secOut}`);
   }
 
-  // Scenario C: SQL 'a -- b'; DROP TABLE, V01 vs V1 duplicate, modified archived migration, and empty index (both RepoGuardrailTest & IndexGuardrailTest)
+  // Scenario B2: -Dguardrails.mode=warn on config secret violations -> prints [WARN] & exits 0 without leaking values
+  const secWarnOut = runCase(secretRepo, 'config', true, ['-Dguardrails.mode=warn']);
+  if (!secWarnOut.includes('[WARN]')) throw new Error(`Expected [WARN] in Java config warn mode: ${secWarnOut}`);
+  for (const leaked of ['urlSecret99', 'jdbcQuerySecret99', 'hardcodeSecret99']) {
+    if (secWarnOut.includes(leaked)) throw new Error(`Java config warn mode leaked secret: ${leaked}`);
+  }
+
+  // Scenario C: SQL 'a -- b'; DROP TABLE, V01 vs V1 duplicate, modified archived migration, and empty index
   const v3Sql = path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V3__drop_after_str.sql');
   fs.writeFileSync(v3Sql, "SELECT 'a -- b'; DROP TABLE users;\n", 'utf8');
-  runCase(validRepo, 'flyway', false);
+  runCase(validRepo, 'migration', false);
   fs.unlinkSync(v3Sql);
 
   const v01Sql = path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V01__dup.sql');
   fs.writeFileSync(v01Sql, 'CREATE TABLE d (id INT);\n', 'utf8');
-  runCase(validRepo, 'flyway', false);
+  runCase(validRepo, 'migration', false);
   fs.unlinkSync(v01Sql);
 
+  // Scenario D: -Dguardrails.fix=true on MigrationGuardrailTest appends new safe .sql without altering existing entries
+  const fixMigRepo = path.join(sandbox, 'java-fix-mig');
+  fs.mkdirSync(path.join(fixMigRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration'), { recursive: true });
+  fs.mkdirSync(path.join(fixMigRepo, 'src', 'test', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(fixMigRepo, 'pom.xml'), '<project/>\n', 'utf8');
+  const m1Lf = 'CREATE TABLE m1 (id INT);\n';
+  const m2Lf = 'CREATE TABLE m2 (id INT);\n';
+  const m1Sha = crypto.createHash('sha256').update(m1Lf, 'utf8').digest('hex');
+  const m2Sha = crypto.createHash('sha256').update(m2Lf, 'utf8').digest('hex');
+  fs.writeFileSync(path.join(fixMigRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V1__init.sql'), m1Lf, 'utf8');
+  fs.writeFileSync(path.join(fixMigRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V2__add.sql'), m2Lf.replaceAll('\n', '\r\n'), 'utf8');
+  const existingMigHeader = `# frozen-header\nmodule-a/src/main/resources/db/migration/V1__init.sql=${m1Sha}\n`;
+  const migChecksumsPath = path.join(fixMigRepo, 'src', 'test', 'resources', 'guardrails-migration-checksums.txt');
+  fs.writeFileSync(migChecksumsPath, existingMigHeader, 'utf8');
+  const migFixOut = runCase(fixMigRepo, 'migration', true, ['-Dguardrails.fix=true']);
+  if (!migFixOut.includes('[FIXED] Appended 1 migration checksum(s)')) {
+    throw new Error(`Expected [FIXED] Appended 1 migration checksum(s), got: ${migFixOut}`);
+  }
+  const afterMigFix = fs.readFileSync(migChecksumsPath, 'utf8');
+  if (!afterMigFix.startsWith(existingMigHeader) || !afterMigFix.includes(`module-a/src/main/resources/db/migration/V2__add.sql=${m2Sha}`)) {
+    throw new Error(`Migration -Dguardrails.fix=true altered existing entries or missed V2 checksum:\n${afterMigFix}`);
+  }
+  runCase(fixMigRepo, 'migration', true);
+
+  // Scenario E: -Dguardrails.fix=true on IndexGuardrailTest fixes drifted manifest glob counter (preserving backticks/fences)
+  const fixIdxRepo = path.join(sandbox, 'java-fix-idx');
+  fs.mkdirSync(path.join(fixIdxRepo, '.guardrails'), { recursive: true });
+  fs.mkdirSync(path.join(fixIdxRepo, 'src', 'test', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(fixIdxRepo, 'pom.xml'), '<project/>\n', 'utf8');
+  fs.writeFileSync(path.join(fixIdxRepo, 'src', 'test', 'resources', 'guide.md'), '# Guide\n', 'utf8');
+  fs.writeFileSync(
+    path.join(fixIdxRepo, '.guardrails', 'manifest.json'),
+    JSON.stringify({ counters: { docs: 'src/test/resources/*.md' } }),
+    'utf8',
+  );
+  const fixIdxPath = path.join(fixIdxRepo, 'src', 'test', 'resources', 'engineering-index.md');
+  fs.writeFileSync(
+    fixIdxPath,
+    '# Index\n[Guide](guide.md)\n<!-- GUARDRAIL: docs=99 --> `<!-- GUARDRAIL: docs=88 -->`\n```md\n<!-- GUARDRAIL: docs=77 -->\n```\n',
+    'utf8',
+  );
+  const idxDriftOut = runCase(fixIdxRepo, 'index', false);
+  if (!idxDriftOut.includes('counter-drift') || !idxDriftOut.includes('-Dguardrails.fix=true')) {
+    throw new Error(`Expected counter-drift with fix hint, got: ${idxDriftOut}`);
+  }
+  const idxFixOut = runCase(fixIdxRepo, 'index', true, ['-Dguardrails.fix=true']);
+  if (!idxFixOut.includes('[FIXED] Updated 1 counter(s)')) {
+    throw new Error(`Expected [FIXED] Updated 1 counter(s), got: ${idxFixOut}`);
+  }
+  const fixedIdxText = fs.readFileSync(fixIdxPath, 'utf8');
+  if (!fixedIdxText.includes('<!-- GUARDRAIL: docs=2 -->') || !fixedIdxText.includes('`<!-- GUARDRAIL: docs=88 -->`') || !fixedIdxText.includes('<!-- GUARDRAIL: docs=77 -->')) {
+    throw new Error(`Index -Dguardrails.fix=true produced unexpected text:\n${fixedIdxText}`);
+  }
+  runCase(fixIdxRepo, 'index', true);
+
+  // Scenario F: -Dguardrails.mode=warn on tampered migration & empty index -> [WARN] + exit 0
   fs.appendFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'db', 'migration', 'V1__init.sql'), '-- tampered\n', 'utf8');
-  runCase(validRepo, 'flyway', false);
+  runCase(validRepo, 'migration', false);
+  const migWarnOut = runCase(validRepo, 'migration', true, ['-Dguardrails.mode=warn']);
+  if (!migWarnOut.includes('[WARN]')) throw new Error(`Expected [WARN] in Java migration warn mode: ${migWarnOut}`);
+
   fs.writeFileSync(path.join(validRepo, 'src', 'test', 'resources', 'engineering-index.md'), '# Empty Index\n', 'utf8');
   runCase(validRepo, 'index', false);
-  runCase(validRepo, 'lite-index', false);
+  const idxWarnOut = runCase(validRepo, 'index', true, ['-Dguardrails.mode=warn']);
+  if (!idxWarnOut.includes('[WARN]')) throw new Error(`Expected [WARN] in Java index warn mode: ${idxWarnOut}`);
 }
 
 async function verifyE2ERegressions(pyBin) {
@@ -1063,7 +1222,72 @@ async function verifyE2ERegressions(pyBin) {
     );
     runSubprocess(pyBin, ['-B', path.join(peGuard, 'check_runner.py')], pyE2e, 'PY docker-compose/django/IndentationError pass');
 
-    console.log('[PASS] E2E monorepo, git-aware env-parity, config/migrations, ReDoS/redaction, anchors, 0444 prune, Py3.8 & junction escapes verified');
+    // 11. Node & Python --fix and --warn (CLI flag + manifest mode: "warn", preserving exit 2 on --only nope)
+    const fwNode = path.join(sandbox, 'fix-warn-node');
+    const fnGuard = path.join(fwNode, 'scripts', 'guardrails');
+    const fnChecks = path.join(fnGuard, 'checks');
+    fs.mkdirSync(path.join(fwNode, '.guardrails'), { recursive: true });
+    fs.mkdirSync(path.join(fwNode, 'docs', 'ai-context'), { recursive: true });
+    fs.mkdirSync(path.join(fwNode, 'src'), { recursive: true });
+    fs.mkdirSync(fnChecks, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-runner.mjs'), path.join(fnGuard, 'check-runner.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-index-sync.mjs'), path.join(fnChecks, 'check-index-sync.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check-env-parity.mjs'), path.join(fnChecks, 'check-env-parity.mjs'));
+    fs.writeFileSync(path.join(fwNode, '.env.example'), 'USED=1\n', 'utf8');
+    fs.writeFileSync(path.join(fwNode, 'src', 'app.ts'), 'export const x = process.env.USED;\n', 'utf8');
+    fs.writeFileSync(path.join(fwNode, '.guardrails', 'manifest.json'), JSON.stringify({ counters: { ts: 'src/*.ts' } }), 'utf8');
+    const fnIdx = path.join(fwNode, 'docs', 'ai-context', 'engineering-index.md');
+    fs.writeFileSync(fnIdx, '# Index\n[App](../../src/app.ts)\n<!-- GUARDRAIL: ts=99 -->\n', 'utf8');
+    const fnFail = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs')], fwNode, 'JS drift fail', null, false);
+    if (fnFail.status !== 1) throw new Error(`Expected exit 1 on drifted counter, got ${fnFail.status}`);
+    const fnWarn = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--warn'], fwNode, 'JS --warn');
+    if (!fnWarn.stdout.includes('[WARN]')) throw new Error(`JS --warn missing [WARN]: ${fnWarn.stdout}`);
+    fs.writeFileSync(path.join(fwNode, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'warn', counters: { ts: 'src/*.ts' } }), 'utf8');
+    const fnManifestWarn = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs')], fwNode, 'JS manifest warn');
+    if (!fnManifestWarn.stdout.includes('[WARN]')) throw new Error(`JS manifest warn missing [WARN]: ${fnManifestWarn.stdout}`);
+    if (runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--warn', '--only', 'nope'], fwNode, 'JS --warn 0-match', null, false).status !== 2) {
+      throw new Error('JS --warn with 0 matched checks must still exit 2');
+    }
+    const fnFix = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--fix'], fwNode, 'JS --fix');
+    if (!fnFix.stdout.includes('[FIXED]')) throw new Error(`JS --fix missing [FIXED]: ${fnFix.stdout}`);
+    fs.writeFileSync(path.join(fwNode, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'enforce', counters: { ts: 'src/*.ts' } }), 'utf8');
+    runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs')], fwNode, 'JS post-fix enforce pass');
+
+    // check-env-parity --fix prunes resolved baseline entries
+    fs.writeFileSync(path.join(fwNode, 'src', 'app.ts'), 'export const x = process.env.USED + process.env.STALE_ENV;\n', 'utf8');
+    runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--only', 'env', '--update-baseline'], fwNode, 'JS env update-baseline');
+    fs.appendFileSync(path.join(fwNode, '.env.example'), 'STALE_ENV=ok\n', 'utf8');
+    const fnEnvFix = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--only', 'env', '--fix'], fwNode, 'JS env --fix');
+    if (!fnEnvFix.stdout.includes('[FIXED] Pruned 1')) throw new Error(`JS env --fix did not prune resolved baseline: ${fnEnvFix.stdout}`);
+
+    const fwPy = path.join(sandbox, 'fix-warn-py');
+    const fpGuard = path.join(fwPy, 'scripts', 'guardrails');
+    const fpChecks = path.join(fpGuard, 'checks');
+    fs.mkdirSync(path.join(fwPy, '.guardrails'), { recursive: true });
+    fs.mkdirSync(path.join(fwPy, 'docs', 'ai-context'), { recursive: true });
+    fs.mkdirSync(path.join(fwPy, 'src'), { recursive: true });
+    fs.mkdirSync(fpChecks, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_runner.py'), path.join(fpGuard, 'check_runner.py'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets/common/check_index_sync.py'), path.join(fpChecks, 'check_index_sync.py'));
+    fs.writeFileSync(path.join(fwPy, 'src', 'mod.py'), 'X = 1\n', 'utf8');
+    fs.writeFileSync(path.join(fwPy, '.guardrails', 'manifest.json'), JSON.stringify({ counters: { py: 'src/*.py' } }), 'utf8');
+    fs.writeFileSync(path.join(fwPy, 'docs', 'ai-context', 'engineering-index.md'), '# Index\n[Mod](../../src/mod.py)\n<!-- GUARDRAIL: py=99 -->\n', 'utf8');
+    const fpFail = runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py')], fwPy, 'PY drift fail', null, false);
+    if (fpFail.status !== 1) throw new Error(`Expected exit 1 on PY drifted counter, got ${fpFail.status}`);
+    const fpWarn = runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py'), '--warn'], fwPy, 'PY --warn');
+    if (!fpWarn.stdout.includes('[WARN]')) throw new Error(`PY --warn missing [WARN]: ${fpWarn.stdout}`);
+    fs.writeFileSync(path.join(fwPy, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'warn', counters: { py: 'src/*.py' } }), 'utf8');
+    const fpManifestWarn = runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py')], fwPy, 'PY manifest warn');
+    if (!fpManifestWarn.stdout.includes('[WARN]')) throw new Error(`PY manifest warn missing [WARN]: ${fpManifestWarn.stdout}`);
+    if (runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py'), '--warn', '--only', 'nope'], fwPy, 'PY --warn 0-match', null, false).status !== 2) {
+      throw new Error('PY --warn with 0 matched checks must still exit 2');
+    }
+    const fpFix = runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py'), '--fix'], fwPy, 'PY --fix');
+    if (!fpFix.stdout.includes('[FIXED]')) throw new Error(`PY --fix missing [FIXED]: ${fpFix.stdout}`);
+    fs.writeFileSync(path.join(fwPy, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'enforce', counters: { py: 'src/*.py' } }), 'utf8');
+    runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py')], fwPy, 'PY post-fix enforce pass');
+
+    console.log('[PASS] E2E monorepo, git-aware env-parity, config/migrations, --fix/--warn, ReDoS/redaction, anchors, 0444 prune, Py3.8 & junction escapes verified');
   } finally {
     removeDirLink(extLink);
     removeDirLink(escIdxLink);
@@ -1129,6 +1353,179 @@ function checkNoSecretLiterals() {
   console.log(`[PASS] Zero contiguous secret-like test literals across ${files.length} file(s)`);
 }
 
+async function verifyGuardrailsCliAndFixtures(pyBin) {
+  const cliPath = path.join(REPO_ROOT, 'assets', 'tools', 'guardrails.mjs');
+  const cliSelf = runSubprocess(process.execPath, [cliPath, '--self-test'], os.tmpdir(), 'guardrails.mjs --self-test');
+  if (!cliSelf.stdout.includes('[PASS]')) throw new Error('guardrails.mjs --self-test missing [PASS]');
+  console.log('[PASS] guardrails.mjs --self-test OK');
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-v3-fixtures-'));
+  try {
+    // 1. Pure Java multi-module Maven (java-index enabled, GuardrailSupport + modular tests rendered)
+    const f1 = path.join(sandbox, 'pure-java-maven');
+    fs.mkdirSync(path.join(f1, 'core', 'src', 'main', 'java', 'com', 'pure', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(f1, 'service', 'src', 'main', 'java', 'com', 'pure', 'service'), { recursive: true });
+    fs.mkdirSync(path.join(f1, 'service', 'src', 'main', 'resources', 'db', 'migration'), { recursive: true });
+    fs.writeFileSync(path.join(f1, 'pom.xml'), '<project><packaging>pom</packaging><modules><module>core</module><module>service</module></modules></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f1, 'core', 'pom.xml'), '<project><dependencies><dependency><artifactId>junit-jupiter</artifactId></dependency></dependencies></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f1, 'service', 'pom.xml'), '<project><dependencies><dependency><artifactId>flyway-core</artifactId></dependency><dependency><artifactId>archunit-junit5</artifactId></dependency></dependencies></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f1, 'core', 'src', 'main', 'java', 'com', 'pure', 'core', 'CoreUtil.java'), 'package com.pure.core;\npublic class CoreUtil {}\n', 'utf8');
+    fs.writeFileSync(path.join(f1, 'service', 'src', 'main', 'java', 'com', 'pure', 'service', 'App.java'), 'package com.pure.service;\npublic class App {}\n', 'utf8');
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(f1, 'service', 'src', 'main', 'java', 'com', 'pure', 'service', `S${i}.java`), 'package com.pure.service;\nclass S' + i + ' {}\n', 'utf8');
+    }
+    const doc1 = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f1, '--json'], sandbox, 'doctor pure-java').stdout);
+    if (doc1.recommendation.runnerStack !== 'java' || !doc1.recommendation.enabled.includes('java-index')) {
+      throw new Error(`Pure Java fixture should enable java-index: ${JSON.stringify(doc1.recommendation)}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'install', f1, '--tier', 'full'], sandbox, 'install pure-java');
+    const modPrefix1 = doc1.stacks.java.moduleDir === '.' ? '' : doc1.stacks.java.moduleDir;
+    const pkgPath1 = doc1.stacks.java.rootPackage.replaceAll('.', '/');
+    const javaDest1 = path.join(f1, modPrefix1, 'src', 'test', 'java', pkgPath1, 'guardrails');
+    for (const fName of ['GuardrailSupport.java', 'IndexGuardrailTest.java', 'ConfigSecretGuardrailTest.java', 'ArchitectureGuardrailTest.java']) {
+      if (!fs.existsSync(path.join(javaDest1, fName))) throw new Error(`Pure Java install missing ${fName}`);
+    }
+
+    // 2. pnpm monorepo with pnpm-workspace.yaml ("frontend", "apps/*") + root .env.example
+    const f2 = path.join(sandbox, 'pnpm-monorepo');
+    fs.mkdirSync(path.join(f2, 'frontend', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(f2, 'apps', 'admin', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(f2, 'package.json'), JSON.stringify({ name: 'mono', packageManager: 'pnpm@10.0.0' }), 'utf8');
+    fs.writeFileSync(path.join(f2, 'pnpm-workspace.yaml'), 'packages:\n  - "frontend"\n  - "apps/*"\n', 'utf8');
+    fs.writeFileSync(path.join(f2, '.env.example'), 'ROOT_API=https://api.example.com\n', 'utf8');
+    fs.writeFileSync(path.join(f2, 'frontend', 'src', 'main.ts'), 'export const u = process.env.ROOT_API + process.env.FRONTEND_MISSING_KEY;\n', 'utf8');
+    fs.writeFileSync(path.join(f2, 'apps', 'admin', 'src', 'index.ts'), 'export const a = process.env.ROOT_API;\n', 'utf8');
+    runSubprocess(process.execPath, [cliPath, 'install', f2, '--tier', 'full', '--mode', 'enforce'], sandbox, 'install pnpm-monorepo');
+    const f2Run = runSubprocess(process.execPath, [path.join(f2, 'scripts', 'guardrails', 'check-runner.mjs'), '--only', 'env'], f2, 'pnpm-monorepo env fail', null, false);
+    if (f2Run.status !== 1 || !`${f2Run.stdout}${f2Run.stderr}`.includes('FRONTEND_MISSING_KEY')) {
+      throw new Error(`pnpm-monorepo check-env-parity missed FRONTEND_MISSING_KEY: ${f2Run.stdout}`);
+    }
+
+    // 3. Python + Alembic (check_config_and_migrations.py --fix appends missing checksum without altering existing entries)
+    const f3 = path.join(sandbox, 'py-alembic');
+    fs.mkdirSync(path.join(f3, 'alembic', 'versions'), { recursive: true });
+    fs.mkdirSync(path.join(f3, 'scripts', 'guardrails', 'baselines'), { recursive: true });
+    fs.writeFileSync(path.join(f3, 'pyproject.toml'), '[project]\nname = "demo"\n', 'utf8');
+    fs.writeFileSync(path.join(f3, 'alembic.ini'), '[alembic]\nscript_location = alembic\n', 'utf8');
+    const a1 = 'revision = "0001"\ndown_revision = None\n';
+    const a2 = 'revision = "0002"\ndown_revision = "0001"\n';
+    const a1Sha = crypto.createHash('sha256').update(a1, 'utf8').digest('hex');
+    const a2Sha = crypto.createHash('sha256').update(a2, 'utf8').digest('hex');
+    fs.writeFileSync(path.join(f3, 'alembic', 'versions', '0001_init.py'), a1, 'utf8');
+    fs.writeFileSync(path.join(f3, 'alembic', 'versions', '0002_next.py'), a2.replaceAll('\n', '\r\n'), 'utf8');
+    const aHeader = `# existing-alembic\nalembic/versions/0001_init.py=${a1Sha}\n`;
+    const aChecksums = path.join(f3, 'scripts', 'guardrails', 'baselines', 'migrations.checksums.txt');
+    fs.writeFileSync(aChecksums, aHeader, 'utf8');
+    runSubprocess(process.execPath, [cliPath, 'install', f3, '--tier', 'full', '--mode', 'enforce'], sandbox, 'install py-alembic');
+    const f3Fix = runSubprocess(pyBin, ['-B', path.join(f3, 'scripts', 'guardrails', 'checks', 'check_config_and_migrations.py'), '--fix'], f3, 'py-alembic --fix');
+    const aAfter = fs.readFileSync(aChecksums, 'utf8');
+    if (!f3Fix.stdout.includes('[FIXED]') || !aAfter.startsWith(aHeader) || !aAfter.includes(`alembic/versions/0002_next.py=${a2Sha}`)) {
+      throw new Error(`Python Alembic --fix failed or altered existing entries:\n${aAfter}`);
+    }
+
+    // 4. Hybrid Spring Boot + pnpm with docs-check.mjs (DOCS-CHECK:) & sync-version.sh
+    const f4 = path.join(sandbox, 'hybrid-boot-pnpm');
+    fs.mkdirSync(path.join(f4, 'frontend', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(f4, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(f4, 'backend', 'src', 'main', 'java', 'com', 'hybrid'), { recursive: true });
+    fs.mkdirSync(path.join(f4, 'backend', 'src', 'main', 'resources', 'db', 'migration'), { recursive: true });
+    fs.writeFileSync(
+      path.join(f4, 'package.json'),
+      JSON.stringify({ name: 'hybrid', packageManager: 'pnpm@11.0.0', scripts: { 'docs:check': 'node scripts/docs-check.mjs', 'version:sync': 'bash scripts/sync-version.sh' } }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(f4, 'pnpm-workspace.yaml'), 'packages:\n  - "frontend"\n', 'utf8');
+    fs.writeFileSync(path.join(f4, 'scripts', 'docs-check.mjs'), '/* <!-- DOCS-CHECK: files=1 --> */\nexport function checkLinks() {}\nexport function checkCounts() {}\n', 'utf8');
+    fs.writeFileSync(path.join(f4, 'scripts', 'sync-version.sh'), '#!/usr/bin/env bash\necho ok\n', 'utf8');
+    fs.writeFileSync(path.join(f4, 'backend', 'pom.xml'), '<project><dependencies><dependency><artifactId>flyway-core</artifactId></dependency><dependency><artifactId>archunit-junit5</artifactId></dependency></dependencies></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f4, 'backend', 'src', 'main', 'java', 'com', 'hybrid', 'HybridApplication.java'), 'package com.hybrid;\npublic class HybridApplication {}\n', 'utf8');
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(f4, 'frontend', 'src', `Page${i}.ts`), `export const p${i} = ${i};\n`, 'utf8');
+    }
+    const doc4a = runSubprocess(process.execPath, [cliPath, 'doctor', f4, '--json'], sandbox, 'doctor hybrid #1').stdout;
+    const doc4b = runSubprocess(process.execPath, [cliPath, 'doctor', f4, '--json'], sandbox, 'doctor hybrid #2').stdout;
+    if (doc4a !== doc4b) throw new Error('doctor --json is not deterministic across 2 runs');
+    const d4 = JSON.parse(doc4a);
+    if (!d4.recommendation.skipped['java-index'] || !d4.recommendation.skipped['contract-version']) {
+      throw new Error(`Hybrid doctor did not skip java-index/contract-version: ${JSON.stringify(d4.recommendation.skipped)}`);
+    }
+    if (d4.existingTools.docsCheck.markerPrefix !== 'DOCS-CHECK') {
+      throw new Error(`Hybrid doctor missed DOCS-CHECK prefix: ${JSON.stringify(d4.existingTools.docsCheck)}`);
+    }
+    if (d4.stacks.java.features.feign || d4.stacks.java.features.dubbo || d4.stacks.java.features.grpc) {
+      throw new Error(`Hybrid doctor misdetected microservice features: ${JSON.stringify(d4.stacks.java.features)}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'install', f4, '--tier', 'full'], sandbox, 'install hybrid');
+    const arch4 = fs.readFileSync(path.join(f4, 'backend', 'src', 'test', 'java', 'com', 'hybrid', 'guardrails', 'ArchitectureGuardrailTest.java'), 'utf8');
+    for (const strippedMarker of ['FeignClient', 'DubboService', 'JavaField', 'GrpcService', 'guardrails:feature']) {
+      if (arch4.includes(strippedMarker)) throw new Error(`Hybrid ArchitectureGuardrailTest did not strip ${strippedMarker}`);
+    }
+
+    // 5. Legacy v2 install lifecycle round-trip: adopt -> idempotent re-adopt / install guard -> upgrade refuses hand edit -> status -> remove -> remove --purge-owned
+    const f5 = path.join(sandbox, 'legacy-v2');
+    fs.mkdirSync(path.join(f5, 'scripts', 'guardrails', 'checks'), { recursive: true });
+    fs.mkdirSync(path.join(f5, 'scripts', 'guardrails', 'baselines'), { recursive: true });
+    fs.mkdirSync(path.join(f5, 'docs', 'ai-context'), { recursive: true });
+    fs.mkdirSync(path.join(f5, 'backend', 'src', 'main', 'java', 'com', 'leg'), { recursive: true });
+    fs.mkdirSync(path.join(f5, 'backend', 'src', 'test', 'java', 'com', 'leg', 'guardrails'), { recursive: true });
+    fs.mkdirSync(path.join(f5, 'backend', 'src', 'test', 'resources', 'guardrails-archunit-store'), { recursive: true });
+    fs.writeFileSync(path.join(f5, 'package.json'), JSON.stringify({ name: 'legacy' }), 'utf8');
+    fs.writeFileSync(path.join(f5, 'scripts', 'guardrails', 'check-runner.mjs'), '// legacy v2\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'scripts', 'guardrails', 'checks', 'check-project-custom.mjs'), '// owned custom\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'scripts', 'guardrails', 'baselines', 'check-env-parity.baseline.txt'), 'b1\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'docs', 'ai-context', 'engineering-index.md'), '# Index\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'backend', 'pom.xml'), '<project><dependencies><dependency><artifactId>flyway-core</artifactId></dependency><dependency><artifactId>archunit-junit5</artifactId></dependency></dependencies></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'backend', 'src', 'main', 'java', 'com', 'leg', 'LegApp.java'), 'package com.leg;\nclass LegApp {}\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'backend', 'src', 'test', 'java', 'com', 'leg', 'guardrails', 'RepoGuardrailTest.java'), 'package com.leg.guardrails;\nclass RepoGuardrailTest {}\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'backend', 'src', 'test', 'resources', 'guardrails-config-allowlist.txt'), 'allow=1\n', 'utf8');
+    fs.writeFileSync(path.join(f5, 'backend', 'src', 'test', 'resources', 'guardrails-archunit-store', 'rules.txt'), 'r1\n', 'utf8');
+
+    runSubprocess(process.execPath, [cliPath, 'adopt', f5], sandbox, 'adopt legacy v2');
+    if (fs.existsSync(path.join(f5, 'backend', 'src', 'test', 'java', 'com', 'leg', 'guardrails', 'RepoGuardrailTest.java'))) {
+      throw new Error('adopt did not delete retired RepoGuardrailTest.java');
+    }
+    if (runSubprocess(process.execPath, [cliPath, 'install', f5], sandbox, 'install after adopt refused', null, false).status === 0) {
+      throw new Error('install must refuse when manifest already exists after adopt');
+    }
+    runSubprocess(process.execPath, [cliPath, 'adopt', f5], sandbox, 'idempotent second adopt');
+
+    const f5Runner = path.join(f5, 'scripts', 'guardrails', 'check-runner.mjs');
+    fs.appendFileSync(f5Runner, '// hand-edited-v3\n', 'utf8');
+    const upg5 = runSubprocess(process.execPath, [cliPath, 'upgrade', f5], sandbox, 'upgrade keeps hand-edit');
+    if (!upg5.stdout.includes('KEEP-MODIFIED') || !fs.readFileSync(f5Runner, 'utf8').includes('// hand-edited-v3')) {
+      throw new Error(`upgrade overwrote hand-edited file: ${upg5.stdout}`);
+    }
+    const st5 = JSON.parse(runSubprocess(process.execPath, [cliPath, 'status', f5, '--json'], sandbox, 'status reports modified').stdout);
+    if (!st5.modified.includes('scripts/guardrails/check-runner.mjs')) {
+      throw new Error(`status did not report modified file: ${JSON.stringify(st5)}`);
+    }
+
+    runSubprocess(process.execPath, [cliPath, 'remove', f5], sandbox, 'remove keeps owned');
+    const ownedList5 = [
+      'scripts/guardrails/checks/check-project-custom.mjs',
+      'scripts/guardrails/baselines/check-env-parity.baseline.txt',
+      'docs/ai-context/engineering-index.md',
+      'backend/src/test/resources/guardrails-config-allowlist.txt',
+      'backend/src/test/resources/guardrails-archunit-store/rules.txt',
+    ];
+    if (fs.existsSync(f5Runner) || fs.existsSync(path.join(f5, '.guardrails', 'manifest.json'))) {
+      throw new Error('remove did not delete managed files or manifest');
+    }
+    for (const rel of ownedList5) {
+      if (!fs.existsSync(path.join(f5, rel))) throw new Error(`remove deleted owned file: ${rel}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'adopt', f5], sandbox, 're-adopt before purge-owned');
+    runSubprocess(process.execPath, [cliPath, 'remove', f5, '--purge-owned'], sandbox, 'remove --purge-owned');
+    for (const rel of ownedList5) {
+      if (fs.existsSync(path.join(f5, rel))) throw new Error(`remove --purge-owned did not delete owned file: ${rel}`);
+    }
+
+    console.log('[PASS] guardrails.mjs 5-archetype fixture suite verified');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+}
+
 async function verifyAll(checkLinks) {
   checkNoSecretLiterals();
   const skillPath = path.join(REPO_ROOT, 'SKILL.md');
@@ -1177,6 +1574,7 @@ async function verifyAll(checkLinks) {
   }
 
   await verifyE2ERegressions(pyBin);
+  await verifyGuardrailsCliAndFixtures(pyBin);
   if (checkLinks) verifyGlobalLinks();
 }
 

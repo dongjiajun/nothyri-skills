@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * @guardrails-version 2.0
+ * @guardrails-version 3.0.0
+ * @guardrails-managed
  * Minimal BaselineRatchet starter (`scripts/guardrails/checks/check-env-parity.mjs`).
  * Verifies process.env / import.meta.env keys against .env.example and scans .env* for secrets.
  */
@@ -130,6 +131,209 @@ function discoverExampleScopes(dirPath, rootReal, depth, out) {
       discoverExampleScopes(path.join(dirPath, entry.name), rootReal, depth + 1, out);
     }
   }
+}
+
+function stripYamlComment(line) {
+  let quote = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '\\' && quote === '"') {
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function compileSegmentGlob(seg) {
+  let rx = '^';
+  for (const ch of seg) {
+    if (ch === '*') rx += '[^/]*';
+    else if (ch === '?') rx += '[^/]';
+    else rx += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`${rx}$`);
+}
+
+function compileWorkspaceNegation(pattern) {
+  const p = normalizePath(pattern).replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!p) return null;
+  let rx = '^';
+  for (let i = 0; i < p.length; i += 1) {
+    if (p.slice(i, i + 3) === '**/' && (i === 0 || p[i - 1] === '/')) {
+      rx += '(?:.+/)?';
+      i += 2;
+    } else if (p.slice(i, i + 2) === '**') {
+      rx += '.*';
+      i += 1;
+    } else if (p[i] === '*') {
+      rx += '[^/]*';
+    } else if (p[i] === '?') {
+      rx += '[^/]';
+    } else {
+      rx += p[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`${rx}$`);
+}
+
+function readWorkspacePatterns(normProject, realRoot) {
+  const patterns = [];
+  const negated = [];
+  let defined = false;
+
+  const yamlPath = path.join(normProject, 'pnpm-workspace.yaml');
+  if (isSafeRegularFile(yamlPath, realRoot)) {
+    let inPackages = false;
+    let baseIndent = -1;
+    for (const rawLine of splitLines(fs.readFileSync(yamlPath, 'utf8'))) {
+      const line = stripYamlComment(rawLine).trimEnd();
+      if (!line.trim()) continue;
+      const indent = line.length - line.trimStart().length;
+      const trimmed = line.trim();
+      if (!inPackages) {
+        const pm = trimmed.match(/^packages\s*:\s*(.*)$/);
+        if (pm && indent === 0) {
+          const rest = pm[1].trim();
+          if (rest.startsWith('[') && rest.endsWith(']')) {
+            for (const item of rest.slice(1, -1).split(',')) {
+              const val = stripOuterQuotes(item.trim());
+              if (!val) continue;
+              defined = true;
+              if (val.startsWith('!')) negated.push(val.slice(1));
+              else patterns.push(val);
+            }
+          } else if (!rest) {
+            inPackages = true;
+            baseIndent = indent;
+          }
+        }
+        continue;
+      }
+      if (indent <= baseIndent && !trimmed.startsWith('-')) {
+        inPackages = false;
+        continue;
+      }
+      if (trimmed.startsWith('-')) {
+        const val = stripOuterQuotes(trimmed.slice(1).trim());
+        if (val) {
+          defined = true;
+          if (val.startsWith('!')) negated.push(val.slice(1));
+          else patterns.push(val);
+        }
+      }
+    }
+  }
+
+  const pkgPath = path.join(normProject, 'package.json');
+  if (isSafeRegularFile(pkgPath, realRoot)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const rawWs = Array.isArray(pkg?.workspaces)
+        ? pkg.workspaces
+        : (Array.isArray(pkg?.workspaces?.packages) ? pkg.workspaces.packages : null);
+      if (rawWs) {
+        for (const entry of rawWs) {
+          if (typeof entry !== 'string') continue;
+          const val = entry.trim();
+          if (!val) continue;
+          defined = true;
+          if (val.startsWith('!')) negated.push(val.slice(1));
+          else patterns.push(val);
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
+  return { defined, patterns, negated };
+}
+
+function discoverWorkspacePackageDirs(normProject, realRoot, scopeSet) {
+  const { defined, patterns, negated } = readWorkspacePatterns(normProject, realRoot);
+  if (!defined) {
+    return discoverWorkspaceFallbackDirs(normProject, realRoot, scopeSet);
+  }
+  const negRegexes = negated.map(compileWorkspaceNegation).filter(Boolean);
+  const isNegated = (rel) => negRegexes.some((rx) => rx.test(rel));
+  const resolved = new Set();
+
+  const walkWildcardSubtree = (dir, depth) => {
+    if (depth > MAX_DISCOVERY_DEPTH || !isSafeDir(dir, realRoot)) return;
+    const absDir = path.resolve(dir);
+    if (absDir !== normProject) {
+      const rel = normalizePath(path.relative(normProject, absDir));
+      if (rel && !isNegated(rel)) resolved.add(absDir);
+    }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (
+        DEFAULT_IGNORED_DIRS.has(entry.name)
+        || TEST_DIR_NAMES.has(entry.name)
+        || CANDIDATE_SRC_DIRS.includes(entry.name)
+      ) continue;
+      walkWildcardSubtree(path.join(dir, entry.name), depth + 1);
+    }
+  };
+
+  const walkSegs = (curDir, segs, segIdx, depth) => {
+    if (depth > MAX_DISCOVERY_DEPTH + 2 || !isSafeDir(curDir, realRoot)) return;
+    if (segIdx === segs.length) {
+      const absDir = path.resolve(curDir);
+      if (absDir !== normProject) {
+        const rel = normalizePath(path.relative(normProject, absDir));
+        if (rel && !isNegated(rel)) resolved.add(absDir);
+      }
+      return;
+    }
+    const seg = segs[segIdx];
+    if (seg === '**') {
+      if (segIdx === segs.length - 1) {
+        walkWildcardSubtree(curDir, depth);
+        return;
+      }
+      walkSegs(curDir, segs, segIdx + 1, depth);
+      for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (
+          DEFAULT_IGNORED_DIRS.has(entry.name)
+          || TEST_DIR_NAMES.has(entry.name)
+          || CANDIDATE_SRC_DIRS.includes(entry.name)
+        ) continue;
+        walkSegs(path.join(curDir, entry.name), segs, segIdx, depth + 1);
+      }
+      return;
+    }
+    if (seg.includes('*') || seg.includes('?')) {
+      const rx = compileSegmentGlob(seg);
+      for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        if (DEFAULT_IGNORED_DIRS.has(entry.name) || TEST_DIR_NAMES.has(entry.name)) continue;
+        if (rx.test(entry.name)) walkSegs(path.join(curDir, entry.name), segs, segIdx + 1, depth + 1);
+      }
+      return;
+    }
+    const nextDir = path.join(curDir, seg);
+    if (isSafeDir(nextDir, realRoot)) walkSegs(nextDir, segs, segIdx + 1, depth + 1);
+  };
+
+  for (const pat of patterns) {
+    const normPat = normalizePath(pat).replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!normPat || normPat === '.') continue;
+    const segs = normPat.split('/').filter(Boolean);
+    if (segs.includes('..')) continue;
+    walkSegs(normProject, segs, 0, 0);
+  }
+
+  return Array.from(resolved).filter((d) => !scopeSet.has(d)).sort();
 }
 
 function discoverWorkspaceFallbackDirs(normProject, realRoot, scopeSet) {
@@ -535,10 +739,10 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
     return declared;
   };
 
-  const wsFallbackDirs = scopeSet.has(normProject)
-    ? discoverWorkspaceFallbackDirs(normProject, realRoot, scopeSet)
+  const wsPackageDirs = scopeSet.has(normProject)
+    ? discoverWorkspacePackageDirs(normProject, realRoot, scopeSet)
     : [];
-  const sourceScanDirs = Array.from(new Set([...scopeDirs, ...wsFallbackDirs])).sort();
+  const sourceScanDirs = Array.from(new Set([...scopeDirs, ...wsPackageDirs])).sort();
   const scannedSrcFiles = new Set();
 
   for (const scanDir of sourceScanDirs) {
@@ -563,7 +767,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
             line: ref.line,
             anchor: `env-missing:${ref.key}`,
             message: `Env var '${ref.key}' is missing from .env.example`,
-            fix: `Document ${ref.key}= in .env.example`,
+            fix: `Document ${ref.key}= in .env.example or run: node scripts/guardrails/check-runner.mjs --fix`,
           });
         }
       }
@@ -572,7 +776,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
 
   const envDirs = [];
   discoverEnvDirs(normProject, realRoot, 0, envDirs);
-  for (const dir of [...scopeDirs, ...wsFallbackDirs]) envDirs.push(dir);
+  for (const dir of [...scopeDirs, ...wsPackageDirs]) envDirs.push(dir);
   const uniqueEnvDirs = Array.from(new Set(envDirs)).sort();
 
   const candidates = [];
@@ -856,7 +1060,68 @@ function runSelfTest() {
       throw new Error(`Monorepo scan mismatch: expected ${JSON.stringify(expectedMono)}, got ${JSON.stringify(monoAnchors)}`);
     }
 
-    // 4. Empty repo must report checkedCount === 0 (CLI exits 2)
+    // 4. pnpm-workspace.yaml (top-level "frontend" + "apps/*" + negated "!" + no fallback) & package.json#workspaces
+    const pnpmRepo = path.join(tmpDir, 'pnpm-ws');
+    fs.mkdirSync(path.join(pnpmRepo, 'frontend', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(pnpmRepo, 'apps', 'miniprogram', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(pnpmRepo, 'packages', 'unlisted', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(pnpmRepo, '.env.example'), 'ROOT_API=https://api.example.com\n', 'utf8');
+    fs.writeFileSync(
+      path.join(pnpmRepo, 'pnpm-workspace.yaml'),
+      "packages:\n  - 'frontend'\n  - 'apps/*'\n  - '!apps/ignored'\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pnpmRepo, 'frontend', 'src', 'main.ts'),
+      'export const f = process.env.ROOT_API + process.env.FRONTEND_MISSING;\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pnpmRepo, 'apps', 'miniprogram', 'src', 'app.ts'),
+      'export const m = process.env.ROOT_API + process.env.MINI_MISSING;\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pnpmRepo, 'packages', 'unlisted', 'src', 'u.ts'),
+      'export const u = process.env.UNLISTED_SHOULD_NOT_FALLBACK;\n',
+      'utf8',
+    );
+    const pnpmAnchors = scanEnvParity(pnpmRepo).violations.map((v) => v.anchor).sort();
+    if (JSON.stringify(pnpmAnchors) !== JSON.stringify(['env-missing:FRONTEND_MISSING', 'env-missing:MINI_MISSING'])) {
+      throw new Error(`pnpm-workspace scan mismatch: ${JSON.stringify(pnpmAnchors)}`);
+    }
+
+    const pkgWsRepo = path.join(tmpDir, 'pkg-ws');
+    fs.mkdirSync(path.join(pkgWsRepo, 'client', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(pkgWsRepo, '.env.example'), 'BASE=1\n', 'utf8');
+    fs.writeFileSync(
+      path.join(pkgWsRepo, 'package.json'),
+      JSON.stringify({ name: 'ws', workspaces: { packages: ['client/**'] } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pkgWsRepo, 'client', 'src', 'idx.ts'),
+      'export const x = process.env.BASE + process.env.CLIENT_MISSING;\n',
+      'utf8',
+    );
+    const pkgWsAnchors = scanEnvParity(pkgWsRepo).violations.map((v) => v.anchor);
+    if (JSON.stringify(pkgWsAnchors) !== JSON.stringify(['env-missing:CLIENT_MISSING'])) {
+      throw new Error(`package.json#workspaces scan mismatch: ${JSON.stringify(pkgWsAnchors)}`);
+    }
+
+    // Verify --fix flag parsing + baseline pruning
+    const fixOpts = parseCliArgs(['--fix'], { allowRunnerFlags: false, allowBaselineFlags: true });
+    if (!fixOpts.fix) throw new Error('Expected parseCliArgs to accept --fix');
+    const fixRatchet = new BaselineRatchet(path.join(tmpDir, 'fix.baseline.txt'));
+    const fixScan1 = scanEnvParity(pnpmRepo);
+    fixRatchet.writeBaseline(fixScan1.violations);
+    fs.appendFileSync(path.join(pnpmRepo, '.env.example'), 'FRONTEND_MISSING=\n', 'utf8');
+    const fixScan2 = scanEnvParity(pnpmRepo);
+    if (fixRatchet.pruneResolved(fixScan2.violations) !== 1) {
+      throw new Error('Expected --fix pruneResolved to remove 1 resolved entry');
+    }
+
+    // 5. Empty repo must report checkedCount === 0 (CLI exits 2)
     const emptyRepo = path.join(tmpDir, 'empty');
     fs.mkdirSync(emptyRepo, { recursive: true });
     if (scanEnvParity(emptyRepo).checkedCount !== 0) {
@@ -894,8 +1159,11 @@ function main() {
     console.log(`[PASS] ${UNIT_NAME} baseline updated (${violations.length} entries)`);
     process.exit(0);
   }
-  if (opts.pruneResolved) ratchet.pruneResolved(violations);
-  if (checkedCount === 0 && !opts.pruneResolved) {
+  if (opts.pruneResolved || opts.fix) {
+    const pruned = ratchet.pruneResolved(violations);
+    if (opts.fix && pruned > 0) console.log(`[FIXED] Pruned ${pruned} resolved baseline entry(s)`);
+  }
+  if (checkedCount === 0 && !opts.pruneResolved && !opts.fix) {
     console.error('[ERROR] check-env-parity matched 0 files (.env.example or .env*)');
     process.exit(2);
   }

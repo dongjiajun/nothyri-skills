@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// @guardrails-version 2.0
+// @guardrails-version 3.0.0
+// @guardrails-managed
 /** Zero-dependency guardrail runner & helpers for Node >= 18 (`scripts/guardrails/check-runner.mjs`). */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -78,6 +79,16 @@ export function findGitRoot(startDir, fallbackRoot = startDir) {
     cur = parent;
   }
   return cur;
+}
+
+export function readManifest(securityRoot) {
+  if (!securityRoot) return {};
+  try {
+    const p = path.join(securityRoot, '.guardrails', 'manifest.json');
+    if (fs.lstatSync(p).isSymbolicLink() || !isWithinRoot(fs.realpathSync(p), fs.realpathSync(securityRoot))) return {};
+    const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+  } catch { return {}; }
 }
 
 function updateFenceState(trimmed, fence) {
@@ -170,12 +181,8 @@ function cleanTarget(raw) {
 
 function makeViolation(ruleId, relPath, line, anchor, message, fix) {
   return {
-    ruleId,
-    relPath: normalizePath(relPath),
-    line,
-    anchor: redactSecrets(anchor),
-    message: redactSecrets(message),
-    fix: redactSecrets(fix),
+    ruleId, relPath: normalizePath(relPath), line,
+    anchor: redactSecrets(anchor), message: redactSecrets(message), fix: redactSecrets(fix),
   };
 }
 
@@ -204,23 +211,14 @@ export function verifyIndexMarkdown(securityRoot, indexFile, countsMap = null) {
   let fenceStart = 0;
 
   if (lines.length > 120) {
-    violations.push(makeViolation(
-      'index-line-budget', relIdx, lines.length, 'budget', `Index has ${lines.length} lines (max 120)`, 'Trim <= 120',
-    ));
+    violations.push(makeViolation('index-line-budget', relIdx, lines.length, 'budget', `Index has ${lines.length} lines (max 120)`, 'Trim <= 120'));
   }
   for (let i = 0; i < lines.length; i += 1) {
     const ln = i + 1;
     const rawLine = lines[i];
     const nextFence = updateFenceState(rawLine.trim(), fence);
-    if (!fence && nextFence) {
-      fence = nextFence;
-      fenceStart = ln;
-      continue;
-    }
-    if (fence) {
-      fence = nextFence;
-      continue;
-    }
+    if (!fence && nextFence) { fence = nextFence; fenceStart = ln; continue; }
+    if (fence) { fence = nextFence; continue; }
     const cleanedLine = rawLine.replace(/`[^`\r\n]+`/g, '');
     for (const gp of cleanedLine.matchAll(GOLDEN_PATH_RE)) {
       checkedCount += 1;
@@ -232,14 +230,8 @@ export function verifyIndexMarkdown(securityRoot, indexFile, countsMap = null) {
           const real = fs.realpathSync(res);
           ok = isWithinRoot(real, realRoot) && fs.readFileSync(real).toString('latin1').trim().length > 0;
         }
-      } catch {
-        ok = false;
-      }
-      if (!ok) {
-        violations.push(makeViolation(
-          'index-golden-path', relIdx, ln, `gp:${rel}`, `Golden path invalid: ${rel}`, 'Fix golden-path',
-        ));
-      }
+      } catch { ok = false; }
+      if (!ok) violations.push(makeViolation('index-golden-path', relIdx, ln, `gp:${rel}`, `Golden path invalid: ${rel}`, 'Fix golden-path'));
     }
     for (const rawT of extractLinkTargets(cleanedLine)) {
       const target = cleanTarget(rawT);
@@ -249,14 +241,8 @@ export function verifyIndexMarkdown(securityRoot, indexFile, countsMap = null) {
       try {
         const res = path.resolve(path.dirname(normIdx), target);
         ok = isWithinRoot(res, normRoot) && fs.existsSync(res) && isWithinRoot(fs.realpathSync(res), realRoot);
-      } catch {
-        ok = false;
-      }
-      if (!ok) {
-        violations.push(makeViolation(
-          'index-broken-link', relIdx, ln, `link:${target}`, `Broken/escaped link: ${rawT.trim()}`, 'Fix link',
-        ));
-      }
+      } catch { ok = false; }
+      if (!ok) violations.push(makeViolation('index-broken-link', relIdx, ln, `link:${target}`, `Broken/escaped link: ${rawT.trim()}`, 'Fix link'));
     }
     if (countsMap !== null) {
       for (const cm of cleanedLine.matchAll(COUNTER_RE)) {
@@ -264,28 +250,15 @@ export function verifyIndexMarkdown(securityRoot, indexFile, countsMap = null) {
         const key = cm[1];
         const declared = Number(cm[2]);
         if (!Object.hasOwn(countsMap, key)) {
-          violations.push(makeViolation(
-            'index-unknown-counter', relIdx, ln, `cnt:${key}`, `Unknown counter '${key}'`, 'Register or remove',
-          ));
+          violations.push(makeViolation('index-unknown-counter', relIdx, ln, `cnt:${key}`, `Unknown counter '${key}'`, 'Register or remove'));
         } else if (declared !== countsMap[key]) {
-          violations.push(makeViolation(
-            'index-counter-drift', relIdx, ln, `cnt:${key}`,
-            `Counter '${key}' is ${declared}, actual ${countsMap[key]}`, `Set ${key}=${countsMap[key]}`,
-          ));
+          violations.push(makeViolation('index-counter-drift', relIdx, ln, `cnt:${key}`, `Counter '${key}' is ${declared}, actual ${countsMap[key]}`, `Set ${key}=${countsMap[key]}`));
         }
       }
     }
   }
-  if (fence) {
-    violations.push(makeViolation(
-      'index-unclosed-fence', relIdx, fenceStart, 'fence', `Unclosed fence at line ${fenceStart}`, 'Close code fence',
-    ));
-  }
-  if (checkedCount === 0 && violations.length === 0) {
-    violations.push(makeViolation(
-      'index-empty-checks', relIdx, 1, 'empty', 'Index has 0 verifiable items', 'Add links or golden-path',
-    ));
-  }
+  if (fence) violations.push(makeViolation('index-unclosed-fence', relIdx, fenceStart, 'fence', `Unclosed fence at line ${fenceStart}`, 'Close code fence'));
+  if (checkedCount === 0 && violations.length === 0) violations.push(makeViolation('index-empty-checks', relIdx, 1, 'empty', 'Index has 0 verifiable items', 'Add links or golden-path'));
   return { violations, checkedCount };
 }
 
@@ -293,23 +266,21 @@ export function parseCliArgs(
   argv = process.argv.slice(2),
   { allowRunnerFlags = true, allowBaselineFlags = true } = {},
 ) {
-  const opts = { selfTest: false, updateBaseline: false, pruneResolved: false, only: null, checksDir: null };
+  const opts = { selfTest: false, updateBaseline: false, pruneResolved: false, fix: false, warn: false, only: null, checksDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-test') opts.selfTest = true;
     else if (arg === '--update-baseline' && allowBaselineFlags) opts.updateBaseline = true;
     else if (arg === '--prune-resolved' && allowBaselineFlags) opts.pruneResolved = true;
+    else if (arg === '--fix' && allowBaselineFlags) opts.fix = true;
+    else if (arg === '--warn' && allowRunnerFlags) opts.warn = true;
     else if (arg === '--only' && allowRunnerFlags) {
-      i += 1;
-      if (i >= argv.length) throw new Error('--only requires value');
+      if (++i >= argv.length) throw new Error('--only requires value');
       opts.only = argv[i];
     } else if (arg === '--checks-dir' && allowRunnerFlags) {
-      i += 1;
-      if (i >= argv.length) throw new Error('--checks-dir requires path');
+      if (++i >= argv.length) throw new Error('--checks-dir requires path');
       opts.checksDir = path.resolve(argv[i]);
-    } else {
-      throw new Error(`Unsupported or unknown argument: ${arg}`);
-    }
+    } else throw new Error(`Unsupported or unknown argument: ${arg}`);
   }
   return opts;
 }
@@ -388,15 +359,9 @@ export function discoverChecks(checksDir, onlyFilter = null, securityRoot = null
     throw new Error(`Checks directory escapes root: ${normalizePath(checksDir)}`);
   }
   return fs.readdirSync(checksDir, { withFileTypes: true })
-    .filter((e) => (
-      e.isFile() && !e.isSymbolicLink() && !e.name.startsWith('_')
-      && !e.name.startsWith('.') && CHECK_FILE_RE.test(e.name)
-    ))
+    .filter((e) => e.isFile() && !e.isSymbolicLink() && !e.name.startsWith('_') && !e.name.startsWith('.') && CHECK_FILE_RE.test(e.name))
     .map((e) => e.name)
-    .filter((n) => (
-      (onlyFilter == null || n.includes(onlyFilter))
-      && isWithinRoot(fs.realpathSync(path.join(checksDir, n)), realDir)
-    ))
+    .filter((n) => (onlyFilter == null || n.includes(onlyFilter)) && isWithinRoot(fs.realpathSync(path.join(checksDir, n)), realDir))
     .sort()
     .map((n) => path.join(checksDir, n));
 }
@@ -425,18 +390,10 @@ export function runChecks(checkFiles, forwardedArgs = [], { capture = false, tim
           if (process.platform === 'win32') {
             spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore', timeout: 5000 });
           } else {
-            try {
-              process.kill(-child.pid, 'SIGKILL');
-            } catch {
-              // child exited concurrently
-            }
+            try { process.kill(-child.pid, 'SIGKILL'); } catch { /* exited */ }
           }
         }
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // child exited concurrently
-        }
+        try { child.kill('SIGKILL'); } catch { /* exited */ }
       }, timeoutMs);
       child.on('error', (err) => {
         clearTimeout(timer);
@@ -514,9 +471,15 @@ async function runInternalSelfTest() {
     if (verifyIndexMarkdown(repo, idx, {}).violations[0].ruleId !== 'index-unknown-counter') {
       throw new Error('Unknown counter should fail');
     }
-    if (findGitRoot(path.join(repo, 'docs'), repo) !== path.resolve(repo)) {
-      throw new Error('findGitRoot fallback failed');
-    }
+    if (findGitRoot(path.join(repo, 'docs'), repo) !== path.resolve(repo)) throw new Error('findGitRoot fallback failed');
+    if (Object.keys(readManifest(repo)).length !== 0) throw new Error('Missing manifest must return {}');
+    fs.mkdirSync(path.join(repo, '.guardrails'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.guardrails', 'manifest.json'), '{bad', 'utf8');
+    if (Object.keys(readManifest(repo)).length !== 0) throw new Error('Invalid manifest must return {}');
+    fs.writeFileSync(path.join(repo, '.guardrails', 'manifest.json'), '{"mode":"warn"}', 'utf8');
+    if (readManifest(repo).mode !== 'warn') throw new Error('Valid manifest read failed');
+    const cli = parseCliArgs(['--fix', '--warn']);
+    if (!cli.fix || !cli.warn) throw new Error('CLI --fix/--warn parse failed');
     fs.mkdirSync(checksDir);
     fs.writeFileSync(path.join(checksDir, 'check-pass.mjs'), "console.log('[PASS] ok');\n", 'utf8');
     if ((await runChecks(discoverChecks(checksDir), [])).code !== 0) throw new Error('Run failed');
@@ -532,46 +495,38 @@ async function runInternalSelfTest() {
 
 async function main() {
   let opts;
-  try {
-    opts = parseCliArgs(process.argv.slice(2));
-  } catch (err) {
+  try { opts = parseCliArgs(process.argv.slice(2)); } catch (err) {
     console.error(`[ERROR] ${err.message}`);
     process.exit(2);
   }
   const runnerDir = path.dirname(fileURLToPath(import.meta.url));
   const checksDir = opts.checksDir ?? path.join(runnerDir, 'checks');
-  const securityRoot = opts.checksDir ? null : findGitRoot(runnerDir, path.resolve(runnerDir, '..', '..'));
+  const defaultRoot = findGitRoot(runnerDir, path.resolve(runnerDir, '..', '..'));
+  const securityRoot = opts.checksDir ? null : defaultRoot;
   try {
     if (opts.selfTest) {
       if ((await runInternalSelfTest()) !== 0) process.exit(1);
-      if (!fs.existsSync(checksDir)) {
-        console.log('[PASS] check-runner.mjs self-test OK (0 child checks)');
-        process.exit(0);
-      }
+      if (!fs.existsSync(checksDir)) { console.log('[PASS] check-runner.mjs self-test OK (0 child checks)'); process.exit(0); }
       const children = discoverChecks(checksDir, opts.only, securityRoot);
-      if (children.length === 0) {
-        console.error('[ERROR] 0 child checks matched');
-        process.exit(2);
-      }
+      if (children.length === 0) { console.error('[ERROR] 0 child checks matched'); process.exit(2); }
       const res = await runChecks(children, ['--self-test']);
       if (res.code === 0) console.log(`[PASS] check-runner.mjs self-test OK (${children.length} child checks)`);
       process.exit(res.code);
     }
-    if (!fs.existsSync(checksDir)) {
-      console.error(`[ERROR] Checks dir missing: ${normalizePath(checksDir)}`);
-      process.exit(2);
-    }
+    if (!fs.existsSync(checksDir)) { console.error(`[ERROR] Checks dir missing: ${normalizePath(checksDir)}`); process.exit(2); }
     const checks = discoverChecks(checksDir, opts.only, securityRoot);
-    if (checks.length === 0) {
-      console.error('[ERROR] 0 checks matched');
-      process.exit(2);
-    }
+    if (checks.length === 0) { console.error('[ERROR] 0 checks matched'); process.exit(2); }
     const forwarded = [
       ...(opts.updateBaseline ? ['--update-baseline'] : []),
       ...(opts.pruneResolved ? ['--prune-resolved'] : []),
+      ...(opts.fix ? ['--fix'] : []),
     ];
     const res = await runChecks(checks, forwarded);
     if (res.code === 0) console.log(`[PASS] check-runner.mjs (${checks.length} check(s) passed)`);
+    else if (res.code === 1 && (opts.warn || readManifest(securityRoot ?? defaultRoot).mode === 'warn')) {
+      console.log('[WARN] guardrails running in warn mode (violations reported, exit 0)');
+      process.exit(0);
+    }
     process.exit(res.code);
   } catch (err) {
     console.error(`[ERROR] ${err.message}`);
@@ -584,14 +539,9 @@ function isMainModule(metaUrl) {
   try {
     let entry = fs.realpathSync(path.resolve(process.argv[1]));
     let self = fs.realpathSync(fileURLToPath(metaUrl));
-    if (process.platform === 'win32') {
-      entry = entry.toLowerCase();
-      self = self.toLowerCase();
-    }
+    if (process.platform === 'win32') { entry = entry.toLowerCase(); self = self.toLowerCase(); }
     return entry === self;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 if (isMainModule(import.meta.url)) main();
