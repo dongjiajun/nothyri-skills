@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test;
  * Enforces per-directory unique versions (with leading-zero normalization), LF-normalized SHA-256
  * immutability, destructive DDL guard with SQL comment stripping, and -Dguardrails.fix=true checksum append.
  *
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  */
 public class MigrationGuardrailTest {
@@ -55,8 +55,15 @@ public class MigrationGuardrailTest {
 
         Map<String, String> manifest = loadChecksums(GuardrailSupport.resolveTestResourceLines(
                 MigrationGuardrailTest.class, repoRoot, "guardrails-migration-checksums.txt"));
+        boolean bootstrap = GuardrailSupport.isBootstrapMode();
+        if (bootstrap && !manifest.isEmpty()) {
+            fail("Refusing -Dguardrails.bootstrap=true when guardrails-migration-checksums.txt "
+                    + "already has entries; use -Dguardrails.fix=true for new safe migrations");
+            return;
+        }
         Set<String> matchedManifestKeys = new HashSet<>();
         Map<String, String> newChecksums = new LinkedHashMap<>();
+        Map<String, String> bootstrapChecksums = new LinkedHashMap<>();
         List<String> violations = new ArrayList<>();
 
         for (Path migrationDir : migrationDirs) {
@@ -105,15 +112,27 @@ public class MigrationGuardrailTest {
                                 + " (create a new migration instead of editing archived SQL)");
                     }
                 } else {
-                    String rawSql = GuardrailSupport.readStringTolerant(sqlFile);
-                    boolean destructive = !rawSql.contains("-- guardrail-allow: destructive-ddl")
-                            && DESTRUCTIVE_DDL_RE.matcher(stripSqlComments(rawSql)).find();
-                    if (destructive) {
-                        violations.add("Unapproved DROP TABLE / TRUNCATE in new migration " + relRepo
-                                + " (add `-- guardrail-allow: destructive-ddl` if intentional,"
-                                + " then run: mvn test -Dguardrails.fix=true)");
-                    } else if (!duplicateVersion) {
-                        newChecksums.put(relRepo, sha);
+                    if (!duplicateVersion) {
+                        bootstrapChecksums.put(relRepo, sha);
+                    }
+                    if (!bootstrap) {
+                        String rawSql = GuardrailSupport.readStringTolerant(sqlFile);
+                        boolean destructive = !rawSql.contains("-- guardrail-allow: destructive-ddl")
+                                && DESTRUCTIVE_DDL_RE.matcher(stripSqlComments(rawSql)).find();
+                        if (destructive) {
+                            if (manifest.isEmpty()) {
+                                violations.add("Unapproved DROP TABLE / TRUNCATE in unarchived migration "
+                                        + relRepo + " (if already deployed, NEVER edit historical SQL — "
+                                        + "run once with -Dguardrails.bootstrap=true; if brand-new "
+                                        + "unmerged SQL, add `-- guardrail-allow: destructive-ddl`)");
+                            } else {
+                                violations.add("Unapproved DROP TABLE / TRUNCATE in new migration "
+                                        + relRepo + " (if brand-new unmerged SQL and intentional, add "
+                                        + "`-- guardrail-allow: destructive-ddl`; never edit deployed SQL)");
+                            }
+                        } else if (!duplicateVersion) {
+                            newChecksums.put(relRepo, sha);
+                        }
                     }
                 }
             }
@@ -124,7 +143,14 @@ public class MigrationGuardrailTest {
                         + " (restore the archived migration file)");
             }
         }
-        if (GuardrailSupport.isFixMode() && !newChecksums.isEmpty()) {
+        if (bootstrap && violations.isEmpty() && !bootstrapChecksums.isEmpty()) {
+            int appended = appendChecksums(repoRoot, bootstrapChecksums);
+            if (appended > 0) {
+                System.out.println("[BOOTSTRAPPED] Recorded " + appended + " existing migration checksum(s)");
+            }
+            return;
+        }
+        if (!bootstrap && GuardrailSupport.isFixMode() && !newChecksums.isEmpty()) {
             int appended = appendChecksums(repoRoot, newChecksums);
             if (appended > 0) {
                 System.out.println("[FIXED] Appended " + appended + " migration checksum(s)");

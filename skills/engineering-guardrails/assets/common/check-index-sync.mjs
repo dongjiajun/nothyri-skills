@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @guardrails-version 3.0.0
+// @guardrails-version 3.1.0
 // @guardrails-managed
 /**
  * Starter unit verifying engineering-index.md links, golden paths, and optional counters.
@@ -126,6 +126,11 @@ export function fixIndexCounters(securityRoot, indexFile, countsMap) {
 }
 
 function runSelfTest() {
+  if (!compileGlob('src/**/*.ts').test('src/a.ts')) throw new Error('compileGlob smoke check failed');
+  if (!parseCliArgs(['--fix'], { allowRunnerFlags: false, allowBaselineFlags: true }).fix) {
+    throw new Error('parseCliArgs --fix smoke check failed');
+  }
+  // guardrails:selftest-full-start
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-index-sync-mjs-'));
   try {
     const repo = path.join(tmpDir, 'repo');
@@ -193,15 +198,15 @@ function runSelfTest() {
     if (verifyIndexMarkdown(repo, idx, counts).violations.length !== 0) {
       throw new Error('Expected 0 violations after fixIndexCounters');
     }
-
-    console.log(`[PASS] ${UNIT_NAME} self-test OK`);
-    return 0;
   } catch (err) {
     console.error(`[FAIL] ${UNIT_NAME}-self-test — ${err.message}`);
     return 1;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  // guardrails:selftest-full-end
+  console.log(`[PASS] ${UNIT_NAME} self-test OK`);
+  return 0;
 }
 
 function main() {

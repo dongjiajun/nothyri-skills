@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
  * Scans multi-module Spring YAML and Properties config files for plaintext secrets without printing values.
  * Supports guardrails-config-allowlist.txt, ClassLoader fallback, and warn/enforce modes.
  *
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  */
 public class ConfigSecretGuardrailTest {
@@ -44,8 +44,16 @@ public class ConfigSecretGuardrailTest {
     private static final Pattern JDBC_QUERY_CRED_RE =
             Pattern.compile("(?i)[?&](?:password|passwd|pwd)=([^&\\s\"']+)");
     private static final Pattern MAVEN_PLACEHOLDER_RE = Pattern.compile("^@[A-Za-z0-9_.-]+@$");
+    private static final Pattern PLACEHOLDER_WORD_RE = Pattern.compile(
+            "(?i)^(yes|no|none|changeme|change_me|your_.*|placeholder|example)$");
     private static final Pattern YAML_BLOCK_SCALAR_RE =
             Pattern.compile("^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)$");
+    private static final Pattern SAFE_SECRET_WRAPPER_RE = Pattern.compile(
+            "^(?i)(?:ENC|DEC|CIPHER|ENCRYPT(?:ED)?|SM4|AES|RSA|KMS|VAULT)\\s*=?\\s*"
+            + "(?:\\([^)\\r\\n]*\\)|\\[[^\\]\\r\\n]*\\]|\\{[^}\\r\\n]*\\})$");
+    private static final Pattern SAFE_SECRET_SCHEME_RE = Pattern.compile(
+            "^(?i)(?:(?:kms|vault|sm|secretsmanager|aws-sm|gcp-sm|azure-kv|nacos|apollo)://"
+            + "|ref\\+[a-z0-9_-]+://|arn:aws:(?:secretsmanager|kms|ssm):)\\S+$");
 
     @Test
     void configFilesMustNotContainPlaintextSecrets() throws IOException {
@@ -57,6 +65,7 @@ public class ConfigSecretGuardrailTest {
         }
         Set<String> allowlist = loadAllowlist(GuardrailSupport.resolveTestResourceLines(
                 ConfigSecretGuardrailTest.class, repoRoot, "guardrails-config-allowlist.txt"));
+        List<Pattern> safePatterns = GuardrailSupport.getSecretSafePatterns(repoRoot);
         List<String> findings = new ArrayList<>();
         for (Path resourcesDir : resourceDirs) {
             List<Path> configs;
@@ -72,14 +81,18 @@ public class ConfigSecretGuardrailTest {
                     fail("Symlinked or out-of-root config file is not allowed: " + cfg);
                     return;
                 }
-                scanConfigFile(repoRoot, cfg, allowlist, findings);
+                scanConfigFile(repoRoot, cfg, allowlist, safePatterns, findings);
             }
         }
         GuardrailSupport.reportOrFail(
-                repoRoot, "Plaintext secret or hardcoded fallback found (use ${ENV_VAR})", findings);
+                repoRoot,
+                "Plaintext secret or hardcoded fallback found (use ${ENV_VAR}, "
+                + "or add custom cipher format to manifest secretSafePatterns)",
+                findings);
     }
 
-    private static void scanConfigFile(Path repoRoot, Path cfg, Set<String> allowlist, List<String> findings)
+    private static void scanConfigFile(Path repoRoot, Path cfg, Set<String> allowlist,
+            List<Pattern> safePatterns, List<String> findings)
             throws IOException {
         String rel = GuardrailSupport.normalize(
                 repoRoot.relativize(cfg.toAbsolutePath().normalize()).toString());
@@ -99,12 +112,12 @@ public class ConfigSecretGuardrailTest {
                 }
                 int sep = findPropertiesSep(trimmed);
                 if (sep <= 0) {
-                    scanUrlCreds(rel, ln, trimmed, trimmed, allowlist, findings);
+                    scanUrlCreds(rel, ln, trimmed, trimmed, allowlist, safePatterns, findings);
                     continue;
                 }
                 String fullKey = stripQuotes(trimmed.substring(0, sep).trim());
                 String val = stripQuotes(trimmed.substring(sep + 1).trim());
-                checkConfigEntry(rel, ln, fullKey, "", val, allowlist, findings);
+                checkConfigEntry(rel, ln, fullKey, "", val, allowlist, safePatterns, findings);
                 continue;
             }
 
@@ -170,7 +183,7 @@ public class ConfigSecretGuardrailTest {
             int sep = findYamlSep(work);
             if (sep <= 0) {
                 String parentKey = keyStack.isEmpty() ? "<item>" : String.join(".", keyStack);
-                scanUrlCreds(rel, ln, parentKey, stripYamlComment(work), allowlist, findings);
+                scanUrlCreds(rel, ln, parentKey, stripYamlComment(work), allowlist, safePatterns, findings);
                 continue;
             }
             String key = stripQuotes(work.substring(0, sep).trim());
@@ -188,10 +201,10 @@ public class ConfigSecretGuardrailTest {
             }
             if ((rawVal.startsWith("{") && rawVal.endsWith("}"))
                     || (rawVal.startsWith("[") && rawVal.endsWith("]"))) {
-                scanYamlFlowValue(rel, ln, fullKey, parentKey, rawVal, allowlist, findings);
+                scanYamlFlowValue(rel, ln, fullKey, parentKey, rawVal, allowlist, safePatterns, findings);
                 continue;
             }
-            checkConfigEntry(rel, ln, fullKey, parentKey, stripQuotes(rawVal), allowlist, findings);
+            checkConfigEntry(rel, ln, fullKey, parentKey, stripQuotes(rawVal), allowlist, safePatterns, findings);
         }
     }
 
@@ -201,26 +214,26 @@ public class ConfigSecretGuardrailTest {
     }
 
     private static void scanYamlFlowValue(String rel, int ln, String fullKey, String parentKey, String rawVal,
-            Set<String> allowlist, List<String> findings) {
+            Set<String> allowlist, List<Pattern> safePatterns, List<String> findings) {
         if (allowlist.contains(rel + "|" + fullKey)) {
             return;
         }
         if (rawVal.startsWith("{") && rawVal.endsWith("}")) {
-            scanYamlFlowMapping(rel, ln, fullKey, rawVal, allowlist, findings);
+            scanYamlFlowMapping(rel, ln, fullKey, rawVal, allowlist, safePatterns, findings);
             return;
         }
         if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
             String inner = rawVal.substring(1, rawVal.length() - 1).trim();
             for (String item : splitFlowEntries(inner)) {
-                scanYamlFlowValue(rel, ln, fullKey, parentKey, item, allowlist, findings);
+                scanYamlFlowValue(rel, ln, fullKey, parentKey, item, allowlist, safePatterns, findings);
             }
             return;
         }
-        scanUrlCreds(rel, ln, fullKey, stripQuotes(rawVal), allowlist, findings);
+        scanUrlCreds(rel, ln, fullKey, stripQuotes(rawVal), allowlist, safePatterns, findings);
     }
 
     private static void scanYamlFlowMapping(String rel, int ln, String fullKey, String flowVal,
-            Set<String> allowlist, List<String> findings) {
+            Set<String> allowlist, List<Pattern> safePatterns, List<String> findings) {
         if (allowlist.contains(rel + "|" + fullKey)) {
             return;
         }
@@ -229,7 +242,7 @@ public class ConfigSecretGuardrailTest {
         for (String entry : splitFlowEntries(inner)) {
             int subSep = findYamlSep(entry);
             if (subSep <= 0) {
-                scanUrlCreds(rel, ln, fullKey, entry, allowlist, findings);
+                scanUrlCreds(rel, ln, fullKey, entry, allowlist, safePatterns, findings);
                 continue;
             }
             String subKey = stripQuotes(entry.substring(0, subSep).trim());
@@ -237,9 +250,10 @@ public class ConfigSecretGuardrailTest {
             String subFullKey = fullKey + "." + subKey;
             if ((subRawVal.startsWith("{") && subRawVal.endsWith("}"))
                     || (subRawVal.startsWith("[") && subRawVal.endsWith("]"))) {
-                scanYamlFlowValue(rel, ln, subFullKey, parentLeaf, subRawVal, allowlist, findings);
+                scanYamlFlowValue(rel, ln, subFullKey, parentLeaf, subRawVal, allowlist, safePatterns, findings);
             } else {
-                checkConfigEntry(rel, ln, subFullKey, parentLeaf, stripQuotes(subRawVal), allowlist, findings);
+                checkConfigEntry(
+                        rel, ln, subFullKey, parentLeaf, stripQuotes(subRawVal), allowlist, safePatterns, findings);
             }
         }
     }
@@ -295,7 +309,7 @@ public class ConfigSecretGuardrailTest {
     }
 
     private static void checkConfigEntry(String rel, int ln, String fullKey, String parentKey,
-            String val, Set<String> allowlist, List<String> findings) {
+            String val, Set<String> allowlist, List<Pattern> safePatterns, List<String> findings) {
         if (allowlist.contains(rel + "|" + fullKey)) {
             return;
         }
@@ -308,43 +322,50 @@ public class ConfigSecretGuardrailTest {
                 && !parentKey.isEmpty()
                 && !NON_SECRET_KEY_RE.matcher(parentKey).find()
                 && SENSITIVE_KEY_RE.matcher(parentKey).matches();
-        if ((leafSensitive || wrappedSensitive) && isPlaintextSecretValue(val)) {
+        if ((leafSensitive || wrappedSensitive) && isPlaintextSecretValue(val, safePatterns)) {
             findings.add(rel + ":" + ln + " key=" + fullKey);
             return;
         }
-        scanUrlCreds(rel, ln, fullKey, val, allowlist, findings);
+        scanUrlCreds(rel, ln, fullKey, val, allowlist, safePatterns, findings);
     }
 
     private static void scanUrlCreds(String rel, int ln, String fullKey, String val,
-            Set<String> allowlist, List<String> findings) {
+            Set<String> allowlist, List<Pattern> safePatterns, List<String> findings) {
         if (allowlist.contains(rel + "|" + fullKey)) {
             return;
         }
         Matcher m = URL_CRED_RE.matcher(val);
         while (m.find()) {
-            if (isPlaintextSecretValue(m.group(1))) {
+            if (isPlaintextSecretValue(m.group(1), safePatterns)) {
                 findings.add(rel + ":" + ln + " key=" + fullKey + " (url-credentials)");
                 return;
             }
         }
         Matcher qm = JDBC_QUERY_CRED_RE.matcher(val);
         while (qm.find()) {
-            if (isPlaintextSecretValue(qm.group(1))) {
+            if (isPlaintextSecretValue(qm.group(1), safePatterns)) {
                 findings.add(rel + ":" + ln + " key=" + fullKey + " (url-credentials)");
                 return;
             }
         }
     }
 
-    private static boolean isPlaintextSecretValue(String val) {
+    private static boolean isPlaintextSecretValue(String val, List<Pattern> safePatterns) {
         String s = val.trim();
         if (s.isEmpty() || "null".equalsIgnoreCase(s) || "~".equals(s)
                 || "true".equalsIgnoreCase(s) || "false".equalsIgnoreCase(s)
+                || PLACEHOLDER_WORD_RE.matcher(s).matches()
                 || MAVEN_PLACEHOLDER_RE.matcher(s).matches()
                 || (s.startsWith("<") && s.endsWith(">"))
-                || (s.startsWith("ENC(") && s.endsWith(")"))
-                || s.startsWith("{cipher}")) {
+                || s.startsWith("{cipher}")
+                || SAFE_SECRET_WRAPPER_RE.matcher(s).matches()
+                || SAFE_SECRET_SCHEME_RE.matcher(s).matches()) {
             return false;
+        }
+        for (Pattern p : safePatterns) {
+            if (p.matcher(s).find()) {
+                return false;
+            }
         }
         if (!s.contains("${")) {
             return true;
@@ -381,7 +402,7 @@ public class ConfigSecretGuardrailTest {
             }
             if (colonIdx != -1) {
                 String fallback = stripQuotes(s.substring(colonIdx + 1, pos).trim());
-                if (isPlaintextSecretValue(fallback)) {
+                if (isPlaintextSecretValue(fallback, safePatterns)) {
                     return true;
                 }
             }
@@ -454,8 +475,13 @@ public class ConfigSecretGuardrailTest {
     }
 
     private static boolean isConfigFileName(String name) {
-        return (name.startsWith("application") || name.startsWith("bootstrap"))
+        boolean baseMatch = (name.startsWith("application") || name.startsWith("bootstrap"))
                 && (name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties"));
+        if (!baseMatch) {
+            return false;
+        }
+        return !name.matches("(?i).*\\.(?:example|sample|template)\\.(?:ya?ml|properties)$")
+                && !name.matches("(?i)^(?:application|bootstrap)-(?:example|sample|template)\\.(?:ya?ml|properties)$");
     }
 
     private static String stripQuotes(String s) {

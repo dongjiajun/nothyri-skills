@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# @guardrails-version 3.0.0
+# @guardrails-version 3.1.0
 # @guardrails-managed
 """Starter unit verifying engineering-index.md links, golden paths, and optional counters.
 
@@ -159,6 +159,10 @@ def fix_index_counters(security_root: Path, index_file: Path, counts_map: Dict[s
 
 
 def run_self_test() -> int:
+    rx = _compile_glob("src/**/*.py")
+    assert rx is not None and rx.match("src/a.py")
+    assert parse_cli_args(["--fix"], allow_runner_flags=False, allow_baseline_flags=True).fix
+    # guardrails:selftest-full-start
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-index-sync-py-"))
     try:
         repo = tmp_dir / "repo"
@@ -218,14 +222,14 @@ def run_self_test() -> int:
             raise AssertionError("fix_index_counters mutated inline backtick or fenced block")
         if verify_index_markdown(repo, idx, counts)[0]:
             raise AssertionError("Expected 0 violations after fix_index_counters")
-
-        print(f"[PASS] {UNIT_NAME} self-test OK")
-        return 0
     except Exception as exc:  # noqa: BLE001
         print(f"[FAIL] {UNIT_NAME}-self-test — {exc}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    # guardrails:selftest-full-end
+    print(f"[PASS] {UNIT_NAME} self-test OK")
+    return 0
 
 
 def main() -> int:

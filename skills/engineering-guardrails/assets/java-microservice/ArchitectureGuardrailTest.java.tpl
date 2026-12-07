@@ -1,5 +1,6 @@
 package {{ROOT_PACKAGE}}.guardrails;
 
+import static com.tngtech.archunit.base.DescribedPredicate.not;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.methods;
@@ -42,7 +43,7 @@ import java.util.concurrent.Executors;
  * Static-bytecode boundaries: invokedynamic (lambdas/method refs), TransactionTemplate, and interface dispatch.
  * Snapshots live in src/test/resources/guardrails-archunit-store.
  *
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  */
 @AnalyzeClasses(packages = "{{ROOT_PACKAGE}}", importOptions = ImportOption.DoNotIncludeTests.class)
@@ -54,19 +55,35 @@ public class ArchitectureGuardrailTest {
     private static final String JAVAX_TX = "javax.transaction.Transactional";
     private static volatile Boolean warnModeCache;
 
-    // 1. Forbid upward leaks and skip-layer persistence access (optional layers avoid failures in 3-tier services)
+    // 1. Forbid upward leaks and skip-layer persistence access (disjoint layers avoid DDD package collisions)
     @ArchTest
     void layerDependenciesMustBeRespected(JavaClasses classes) {
-        // Add "..api.." to Api only if it holds inbound HTTP/RPC endpoints (never outbound Feign/Dubbo interfaces)
+        DescribedPredicate<JavaClass> apiLayer =
+                resideInAnyPackage("..controller..", "..web..", "..interfaces..");
+        DescribedPredicate<JavaClass> persistenceLayer =
+                resideInAnyPackage("..mapper..", "..repository..", "..dao..", "..persistence..")
+                        .and(not(apiLayer));
+        DescribedPredicate<JavaClass> serviceLayer =
+                resideInAnyPackage("..service..", "..application..")
+                        .and(not(apiLayer)).and(not(persistenceLayer));
+        DescribedPredicate<JavaClass> domainLayer =
+                resideInAnyPackage("..domain..")
+                        .and(not(apiLayer)).and(not(persistenceLayer)).and(not(serviceLayer));
+        DescribedPredicate<JavaClass> runtimeLayer =
+                resideInAnyPackage("..config..", "..security..", "..job..", "..task..",
+                        "..scheduler..", "..listener..", "..consumer..", "..bootstrap..", "..infrastructure..")
+                        .and(not(apiLayer)).and(not(persistenceLayer))
+                        .and(not(serviceLayer)).and(not(domainLayer));
         checkRule(freeze(
                 layeredArchitecture().consideringAllDependencies()
                         .withOptionalLayers(true)
-                        .layer("Api").definedBy("..controller..", "..web..", "..interfaces..")
-                        .layer("Service").definedBy("..service..", "..application..")
-                        .layer("Domain").definedBy("..domain..")
-                        .layer("Persistence").definedBy("..mapper..", "..repository..", "..dao..", "..persistence..")
+                        .layer("Api").definedBy(apiLayer)
+                        .layer("Service").definedBy(serviceLayer)
+                        .layer("Domain").definedBy(domainLayer)
+                        .layer("Persistence").definedBy(persistenceLayer)
+                        .layer("Runtime").definedBy(runtimeLayer)
                         .whereLayer("Api").mayNotBeAccessedByAnyLayer()
-                        .whereLayer("Persistence").mayOnlyBeAccessedByLayers("Service")
+                        .whereLayer("Persistence").mayOnlyBeAccessedByLayers("Service", "Runtime")
                         .whereLayer("Domain").mayNotAccessAnyLayer()
                         .allowEmptyShould(true)
         ), classes);
@@ -116,7 +133,31 @@ public class ArchitectureGuardrailTest {
             rule.check(classes);
         } catch (AssertionError err) {
             System.out.println("[WARN] Architecture guardrail violation (warn mode): " + err.getMessage());
+        } catch (RuntimeException err) {
+            if (isFreezeStoreException(err)) {
+                System.out.println("[WARN] Architecture guardrail store warning (warn mode): "
+                        + err.getMessage());
+                return;
+            }
+            throw err;
         }
+    }
+
+    private static boolean isFreezeStoreException(Throwable err) {
+        Throwable cur = err;
+        for (int depth = 0; cur != null && depth < 10; depth++) {
+            String cls = cur.getClass().getName();
+            String msg = cur.getMessage();
+            if (cls.startsWith("com.tngtech.archunit.library.freeze.")) {
+                return true;
+            }
+            if (msg != null && (msg.contains("allowStoreCreation")
+                    || msg.contains("allowStoreUpdate") || msg.contains("ViolationStore"))) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private static boolean isWarnMode() {
@@ -259,9 +300,11 @@ public class ArchitectureGuardrailTest {
                 // guardrails:feature grpc
                 || target.getSimpleName().endsWith("BlockingStub")
                 // guardrails:end
-                || target.getName().endsWith("RestTemplate")
-                || target.getName().endsWith("RestClient")
-                || target.getName().endsWith("WebClient")) {
+                || target.getName().equals("org.springframework.web.client.RestTemplate")
+                || target.getName().equals("org.springframework.web.client.RestClient")
+                || target.getName().startsWith("org.springframework.web.client.RestClient$")
+                || target.getName().equals("org.springframework.web.reactive.function.client.WebClient")
+                || target.getName().startsWith("org.springframework.web.reactive.function.client.WebClient$")) {
             return true;
         }
         // guardrails:feature http-exchange

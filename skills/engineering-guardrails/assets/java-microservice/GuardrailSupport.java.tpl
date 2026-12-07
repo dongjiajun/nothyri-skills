@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import org.junit.jupiter.api.Assertions;
 
 /**
@@ -35,13 +36,15 @@ import org.junit.jupiter.api.Assertions;
  * Provides root/resource resolution, symlink containment, tolerant UTF-8 I/O, manifest parsing,
  * glob counter evaluation, SHA-256 LF normalization, and warn/enforce reporting.
  *
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  */
 final class GuardrailSupport {
 
     static final Set<String> IGNORED_DIRS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            ".git", "node_modules", "target", "build", "dist", "out", ".gradle", ".venv", "venv", "__pycache__")));
+            ".git", "node_modules", "target", "build", "dist", "out", ".gradle", ".venv", "venv",
+            "__pycache__", ".next", ".nuxt", ".turbo", ".tox", ".nox", ".pytest_cache",
+            ".mypy_cache", ".ruff_cache", "coverage", "htmlcov", ".guardrails")));
     private static final boolean IS_WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     private static final List<String> DEFAULT_MIGRATION_SUBDIRS =
@@ -282,6 +285,27 @@ final class GuardrailSupport {
         return DEFAULT_MIGRATION_SUBDIRS;
     }
 
+    static List<Pattern> getSecretSafePatterns(Path repoRoot) {
+        Object raw = readManifestJson(repoRoot).get("secretSafePatterns");
+        if (!(raw instanceof List<?>)) {
+            return Collections.emptyList();
+        }
+        List<Pattern> out = new ArrayList<>();
+        for (Object item : (List<?>) raw) {
+            if (item instanceof String) {
+                String pat = ((String) item).trim();
+                if (!pat.isEmpty()) {
+                    try {
+                        out.add(Pattern.compile(pat));
+                    } catch (PatternSyntaxException ex) {
+                        Assertions.fail("Invalid regex in .guardrails/manifest.json secretSafePatterns: " + pat);
+                    }
+                }
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
     static boolean isWarnMode(Path repoRoot) {
         String prop = System.getProperty("guardrails.mode");
         if (prop != null && !prop.trim().isEmpty()) {
@@ -293,6 +317,10 @@ final class GuardrailSupport {
 
     static boolean isFixMode() {
         return "true".equalsIgnoreCase(System.getProperty("guardrails.fix"));
+    }
+
+    static boolean isBootstrapMode() {
+        return "true".equalsIgnoreCase(System.getProperty("guardrails.bootstrap"));
     }
 
     static void reportOrFail(Path repoRoot, String header, List<String> violations) {
@@ -319,8 +347,11 @@ final class GuardrailSupport {
                 String key = ((String) entry.getKey()).trim();
                 String glob = ((String) entry.getValue()).trim();
                 if (!key.isEmpty() && !glob.isEmpty()) {
-                    compiled.put(key, compileGlob(glob));
-                    counts.put(key, 0);
+                    Pattern compiledGlob = compileGlob(glob);
+                    if (compiledGlob != null) {
+                        compiled.put(key, compiledGlob);
+                        counts.put(key, 0);
+                    }
                 }
             }
         }
@@ -361,6 +392,9 @@ final class GuardrailSupport {
 
     private static Pattern compileGlob(String glob) {
         String g = normalize(glob).replaceAll("^\\./+", "").replaceAll("^/+", "");
+        if (g.isEmpty() || Arrays.asList(g.split("/")).contains("..")) {
+            return null;
+        }
         StringBuilder re = new StringBuilder("^");
         for (int i = 0; i < g.length(); i++) {
             char c = g.charAt(i);

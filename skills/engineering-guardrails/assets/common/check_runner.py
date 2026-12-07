@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# @guardrails-version 3.0.0
+# @guardrails-version 3.1.0
 # @guardrails-managed
 """Zero-dependency guardrail runner & helpers for Python >= 3.8 (`scripts/guardrails/check_runner.py`)."""
 
@@ -346,6 +346,7 @@ class CliOptions:
     prune_resolved: bool = False
     fix: bool = False
     warn: bool = False
+    enforce: bool = False
     only: Optional[str] = None
     checks_dir: Optional[Path] = None
 
@@ -368,6 +369,8 @@ def parse_cli_args(
             opts.fix = True
         elif a == "--warn" and allow_runner_flags:
             opts.warn = True
+        elif a == "--enforce" and allow_runner_flags:
+            opts.enforce = True
         elif a == "--only" and allow_runner_flags:
             i += 1
             if i >= len(argv):
@@ -381,6 +384,8 @@ def parse_cli_args(
         else:
             raise ValueError(f"Unsupported or unknown argument: {a}")
         i += 1
+    if opts.warn and opts.enforce:
+        raise ValueError("--warn and --enforce cannot be used together")
     return opts
 
 
@@ -453,6 +458,8 @@ def run_checks(
 
 
 def _run_internal_self_test(runner_dir: Path) -> int:
+    assert parse_cli_args(["--enforce"]).enforce and "<REDACTED>" in redact_secrets("password=abc123")
+    # guardrails:selftest-full-start
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-runner-py-"))
     try:
         oa, st = "sk" + "-proj-" + "0" * 20, "sk" + "_live_" + "1" * 24
@@ -472,67 +479,53 @@ def _run_internal_self_test(runner_dir: Path) -> int:
             "my secret pass", "x y", "k1,k2", '\\"secret\\"', "topsecretvalue123", "payload123",
             oa, st, gg, gh, aw, "s3cr3t", "p@ssw0rd", "MIIEow", "pgpBodyData",
         ):
-            if leak in red:
-                raise AssertionError(f"Redaction leaked: {leak}")
-        if "@db.example.com/app" not in red:
-            raise AssertionError("URL host corrupted")
+            assert leak not in red, f"Redaction leaked: {leak}"
+        assert "@db.example.com/app" in red, "URL host corrupted"
         t0 = time.monotonic()
         redos_out = redact_secrets("a" * 20000 + 'password="unclosed')
-        if (time.monotonic() - t0) >= 0.5 or not redos_out.endswith('password="unclosed'):
-            raise AssertionError("ReDoS check failed")
+        assert (time.monotonic() - t0) < 0.5 and redos_out.endswith('password="unclosed'), "ReDoS check failed"
         ratchet, v1 = BaselineRatchet(tmp_dir / "b.txt"), Violation("r", "a.py", 1, "a", "m", "f")
         ratchet.write_baseline([v1])
-        if len(ratchet.evaluate([v1, v1]).unbaselined) != 1:
-            raise AssertionError("Multiset duplicate leak")
+        assert len(ratchet.evaluate([v1, v1]).unbaselined) == 1, "Multiset duplicate leak"
         with ratchet.baseline_file.open("a", encoding="utf-8") as fh:
             fh.write("# keep\n")
-        if ratchet.prune_resolved([v1]) != 0 or "# keep" not in ratchet.baseline_file.read_text(encoding="utf-8"):
-            raise AssertionError("prune_resolved wrote when 0 resolved")
+        assert ratchet.prune_resolved([v1]) == 0 and "# keep" in ratchet.baseline_file.read_text(encoding="utf-8")
         ratchet.prune_resolved([])
-        if ratchet.load_list():
-            raise AssertionError("prune_resolved failed")
+        assert not ratchet.load_list(), "prune_resolved failed"
         repo = tmp_dir / "repo"
         (repo / "docs").mkdir(parents=True)
         (repo / "a.bin").write_bytes(b"\x80\xff non-utf8 \n")
         idx = repo / "docs" / "index.md"
         idx.write_text("<!-- empty -->\n", encoding="utf-8")
-        if verify_index_markdown(repo, idx, {})[0][0].rule_id != "index-empty-checks":
-            raise AssertionError("Empty index should fail")
+        assert verify_index_markdown(repo, idx, {})[0][0].rule_id == "index-empty-checks", "Empty index should fail"
         nested = '[![b](../a.bin "step 1)")](../a.bin) `<!-- GUARDRAIL: typo=1 -->`'
         ok_doc = "\n".join(
             ["line"] * 116 + [nested, "<!-- GUARDRAIL: golden-path=a.bin -->", "<!-- GUARDRAIL: ok=1 -->"]
         ) + "\n"
         idx.write_text(ok_doc, encoding="utf-8")
-        if verify_index_markdown(repo, idx, {"ok": 1})[0]:
-            raise AssertionError("120-line / nested link / binary GP failed")
-        if verify_index_markdown(repo, idx, {})[0][0].rule_id != "index-unknown-counter":
-            raise AssertionError("Unknown counter should fail")
-        if find_git_root(repo / "docs", repo) != Path(os.path.abspath(str(repo))):
-            raise AssertionError("find_git_root fallback failed")
-        if read_manifest(repo) != {}:
-            raise AssertionError("Missing manifest must return {}")
+        assert not verify_index_markdown(repo, idx, {"ok": 1})[0], "120-line / nested link / binary GP failed"
+        assert verify_index_markdown(repo, idx, {})[0][0].rule_id == "index-unknown-counter"
+        assert find_git_root(repo / "docs", repo) == Path(os.path.abspath(str(repo))), "find_git_root fallback failed"
+        assert read_manifest(repo) == {}, "Missing manifest must return {}"
         (repo / ".guardrails").mkdir(parents=True, exist_ok=True)
         (repo / ".guardrails" / "manifest.json").write_text("{bad", encoding="utf-8")
-        if read_manifest(repo) != {}:
-            raise AssertionError("Invalid manifest must return {}")
+        assert read_manifest(repo) == {}, "Invalid manifest must return {}"
         (repo / ".guardrails" / "manifest.json").write_text('{"mode":"warn"}', encoding="utf-8")
-        if read_manifest(repo).get("mode") != "warn":
-            raise AssertionError("Valid manifest read failed")
+        assert read_manifest(repo).get("mode") == "warn", "Valid manifest read failed"
         cli = parse_cli_args(["--fix", "--warn"])
-        if not cli.fix or not cli.warn:
-            raise AssertionError("CLI --fix/--warn parse failed")
+        assert cli.fix and cli.warn, "CLI --fix/--warn parse failed"
         checks_dir = tmp_dir / "checks"
         checks_dir.mkdir()
         (checks_dir / "check_pass.py").write_text("print('[PASS] ok')\n", encoding="utf-8")
-        if run_checks(discover_checks(checks_dir), [], runner_dir)[0] != 0:
-            raise AssertionError("Run failed")
-        print("[PASS] check_runner.py internal self-test verified")
-        return 0
+        assert run_checks(discover_checks(checks_dir), [], runner_dir)[0] == 0, "Run failed"
     except Exception as exc:  # noqa: BLE001
         print(f"[FAIL] check_runner.py self-test — {exc}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    # guardrails:selftest-full-end
+    print("[PASS] check_runner.py internal self-test verified")
+    return 0
 
 
 def main() -> int:
@@ -575,7 +568,7 @@ def main() -> int:
         code, _ = run_checks(checks, fwd, runner_dir)
         if code == 0:
             print(f"[PASS] check_runner.py ({len(checks)} check(s) passed)")
-        elif code == 1 and (opts.warn or read_manifest(security_root or default_root).get("mode") == "warn"):
+        elif code == 1 and not opts.enforce and (opts.warn or read_manifest(security_root or default_root).get("mode") == "warn"):
             print("[WARN] guardrails running in warn mode (violations reported, exit 0)")
             return 0
         return code

@@ -36,7 +36,7 @@ nothyri-skills/
 
 | Skill | 说明 | 文档 |
 |---|---|---|
-| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill（v3.0）：提供确定性脚手架 `guardrails.mjs`（`doctor`/`install`/`adopt`/`upgrade`/`status`/`remove`）、`.guardrails/manifest.json` 资产隔离、`warn` 观察期与 `--fix` 自愈，通过 5 个模块化 Java 模板与根部 Node/Python Runner 建立可执行架构护栏、受检工程索引与跨 Agent `AGENTS.md` 锚点（无 Node >= 18 时提供 `manual.md` 离线兜底）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
+| `engineering-guardrails` | 面向演进中软件工程的外挂治理 Skill（v3.1）：提供确定性脚手架 `guardrails.mjs`（`doctor`/`install`/`adopt`/`upgrade`/`promote`/`status`/`remove`）、三通道载体（`local`/`existing-test`/`ci`）、精简落盘与锚点双向管理、企业密管 `secretSafePatterns` 分流、Java 存量 Flyway `-Dguardrails.bootstrap=true` 与 ArchUnit `warn` 兜底，支持 Java/Node/Python/Go/Rust/.NET（无 Node >= 18 时提供 `manual.md` 离线兜底）。 | [SKILL.md](./skills/engineering-guardrails/SKILL.md) · [README.md](./skills/engineering-guardrails/README.md) |
 
 ## 安装与使用
 

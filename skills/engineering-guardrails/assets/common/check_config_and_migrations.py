@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# @guardrails-version 3.0.0
+# @guardrails-version 3.1.0
 # @guardrails-managed
 """Zero-dependency config secret & migration integrity guardrail (`scripts/guardrails/checks/check_config_and_migrations.py`).
 
@@ -17,7 +17,7 @@ import sys
 import tempfile
 import tokenize
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Pattern, Sequence, Set, Tuple
 
 GUARDRAILS_DIR = Path(__file__).resolve().parent.parent
 if str(GUARDRAILS_DIR) not in sys.path:
@@ -31,6 +31,7 @@ from check_runner import (  # noqa: E402
     is_within_root,
     normalize_path,
     parse_cli_args,
+    read_manifest,
 )
 
 UNIT_NAME = "check_config_and_migrations"
@@ -60,11 +61,21 @@ NON_SECRET_BOOL_PREFIX_RE = re.compile(
 NON_SECRET_SUFFIX_RE = re.compile(
     r"[-_](?:header|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|millis|ms"
     r"|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|issuer|subject"
-    r"|audience|name|path|file|location|url|uri|endpoint|enabled|disabled|required|length|size|count)$",
+    r"|audience|provider|name|path|file|location|url|uri|endpoint|enabled|disabled|required|length|size|count)$",
     re.IGNORECASE,
 )
 URL_CRED_RE = re.compile(r"://[^/\s:@\"']*:([^/\s@\"']+)@")
 PLACEHOLDER_WORD_RE = re.compile(r"^(?:changeme|change_me|your_.*|placeholder|example)$", re.IGNORECASE)
+SAFE_SECRET_WRAPPER_RE = re.compile(
+    r"^(?:ENC|DEC|CIPHER|ENCRYPT(?:ED)?|SM4|AES|RSA|KMS|VAULT)\s*=?\s*"
+    r"(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|\{[^}\r\n]*\})$",
+    re.IGNORECASE,
+)
+SAFE_SECRET_SCHEME_RE = re.compile(
+    r"^(?:(?:kms|vault|sm|secretsmanager|aws-sm|gcp-sm|azure-kv|nacos|apollo)://"
+    r"|ref\+[a-z0-9_-]+://|arn:aws:(?:secretsmanager|kms|ssm):)\S+$",
+    re.IGNORECASE,
+)
 INI_INTERP_RE = re.compile(r"^%\([^)]+\)[sdfr]$")
 BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]\d*|\d+[+-]?)?$")
 
@@ -185,14 +196,36 @@ def _find_unquoted_sep(text: str, seps: str) -> int:
     return -1
 
 
-def is_plaintext_secret_value(raw_val: str) -> bool:
+def load_secret_safe_patterns(security_root: Path) -> List[Pattern[str]]:
+    """Compile regex patterns from `.guardrails/manifest.json#secretSafePatterns`, failing closed on bad regex."""
+    raw = read_manifest(security_root).get("secretSafePatterns")
+    if not isinstance(raw, list):
+        return []
+    compiled: List[Pattern[str]] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            pat = item.strip()
+            try:
+                compiled.append(re.compile(pat))
+            except re.error as exc:
+                raise ValueError(f"Invalid regex in .guardrails/manifest.json secretSafePatterns: {pat} ({exc})") from exc
+    return compiled
+
+
+def is_plaintext_secret_value(raw_val: str, safe_patterns: Sequence[Pattern[str]] = ()) -> bool:
     """Return True if raw_val looks like a hardcoded credential rather than a placeholder or metadata."""
     s = _strip_quotes(raw_val)
     if not s or s.lower() in {"null", "~", "true", "false", "none", "yes", "no"}:
         return False
     if PLACEHOLDER_WORD_RE.match(s) or INI_INTERP_RE.match(s):
         return False
-    if (s.startswith("<") and s.endswith(">")) or (s.startswith("ENC(") and s.endswith(")")) or s.startswith("{cipher}"):
+    if (
+        (s.startswith("<") and s.endswith(">"))
+        or s.startswith("{cipher}")
+        or SAFE_SECRET_WRAPPER_RE.match(s)
+        or SAFE_SECRET_SCHEME_RE.match(s)
+        or any(p.search(s) for p in safe_patterns)
+    ):
         return False
     if re.match(r"^!env(?:\s+|$)", s, re.IGNORECASE):
         return False
@@ -239,14 +272,14 @@ def is_plaintext_secret_value(raw_val: str) -> bool:
                 if after_colon[:1] in ("-", "+", "="):
                     after_colon = after_colon[1:]
                 fallback = _strip_quotes(after_colon)
-                if is_plaintext_secret_value(fallback):
+                if is_plaintext_secret_value(fallback, safe_patterns):
                     return True
         else:
             inner = s[start + 2 : pos]
             dm = re.match(r"^[A-Za-z_][A-Za-z0-9_]*([-+=?])([\s\S]*)$", inner)
             if dm and dm.group(1) != "?":
                 fallback = _strip_quotes(dm.group(2))
-                if is_plaintext_secret_value(fallback):
+                if is_plaintext_secret_value(fallback, safe_patterns):
                     return True
         idx = pos + 1
 
@@ -266,9 +299,16 @@ def _is_non_secret_key(leaf: str) -> bool:
     )
 
 
-def _scan_url_creds(rel: str, ln: int, full_key: str, val: str, violations: List[Violation]) -> None:
+def _scan_url_creds(
+    rel: str,
+    ln: int,
+    full_key: str,
+    val: str,
+    violations: List[Violation],
+    safe_patterns: Sequence[Pattern[str]] = (),
+) -> None:
     for m in URL_CRED_RE.finditer(val):
-        if is_plaintext_secret_value(m.group(1)):
+        if is_plaintext_secret_value(m.group(1), safe_patterns):
             violations.append(
                 Violation(
                     "config-url-credential",
@@ -320,6 +360,7 @@ def _check_config_entry(
     val: str,
     violations: List[Violation],
     flow_sep: str = ":",
+    safe_patterns: Sequence[Pattern[str]] = (),
 ) -> None:
     stripped = val.strip()
     if (
@@ -337,7 +378,7 @@ def _check_config_entry(
                     sub_val = _strip_quotes(item[sep + 1 :].strip())
                     leaf_parent = full_key.rsplit(".", 1)[-1]
                     _check_config_entry(
-                        rel, ln, f"{full_key}.{sub_key}", leaf_parent, sub_val, violations, flow_sep
+                        rel, ln, f"{full_key}.{sub_key}", leaf_parent, sub_val, violations, flow_sep, safe_patterns
                     )
             return
 
@@ -347,7 +388,7 @@ def _check_config_entry(
         wrapped_sens = leaf.lower() in {"value", "raw", "text"} and bool(
             parent_key and not _is_non_secret_key(parent_key) and SENSITIVE_KEY_RE.match(parent_key)
         )
-        if (leaf_sens or wrapped_sens) and is_plaintext_secret_value(stripped):
+        if (leaf_sens or wrapped_sens) and is_plaintext_secret_value(stripped, safe_patterns):
             violations.append(
                 Violation(
                     "config-plaintext-secret",
@@ -359,22 +400,32 @@ def _check_config_entry(
                 )
             )
             return
-    _scan_url_creds(rel, ln, full_key, stripped, violations)
+    _scan_url_creds(rel, ln, full_key, stripped, violations, safe_patterns)
 
 
-def _scan_env_file(file_path: Path, rel: str, violations: List[Violation]) -> None:
+def _scan_env_file(
+    file_path: Path,
+    rel: str,
+    violations: List[Violation],
+    safe_patterns: Sequence[Pattern[str]] = (),
+) -> None:
     lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     for ln, line in enumerate(lines, start=1):
         m = ENV_DECL_RE.match(line)
         if not m:
-            _scan_url_creds(rel, ln, "<env>", _strip_inline_comment(line), violations)
+            _scan_url_creds(rel, ln, "<env>", _strip_inline_comment(line), violations, safe_patterns)
             continue
         key = m.group(1)
         val = _strip_inline_comment(m.group(2))
-        _check_config_entry(rel, ln, key, "", val, violations)
+        _check_config_entry(rel, ln, key, "", val, violations, safe_patterns=safe_patterns)
 
 
-def _scan_yaml_file(file_path: Path, rel: str, violations: List[Violation]) -> None:
+def _scan_yaml_file(
+    file_path: Path,
+    rel: str,
+    violations: List[Violation],
+    safe_patterns: Sequence[Pattern[str]] = (),
+) -> None:
     lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     stack: List[Tuple[int, str]] = []
     in_block_scalar = False
@@ -422,12 +473,16 @@ def _scan_yaml_file(file_path: Path, rel: str, violations: List[Violation]) -> N
                     env_key = em.group(1)
                     env_val = _strip_inline_comment(em.group(2))
                     full_key = ".".join([*(k for _, k in stack), env_key]) if stack else env_key
-                    _check_config_entry(rel, ln, full_key, parent_key, _strip_quotes(env_val), violations, flow_sep=":")
+                    _check_config_entry(
+                        rel, ln, full_key, parent_key, _strip_quotes(env_val), violations, flow_sep=":", safe_patterns=safe_patterns
+                    )
                     continue
                 if item_unquoted.startswith("{") and item_unquoted.endswith("}"):
-                    _check_config_entry(rel, ln, parent, parent_key, item_unquoted, violations, flow_sep=":")
+                    _check_config_entry(
+                        rel, ln, parent, parent_key, item_unquoted, violations, flow_sep=":", safe_patterns=safe_patterns
+                    )
                     continue
-            _scan_url_creds(rel, ln, parent, item_cleaned, violations)
+            _scan_url_creds(rel, ln, parent, item_cleaned, violations, safe_patterns)
             continue
 
         key = _strip_quotes(work[:sep].strip())
@@ -442,10 +497,15 @@ def _scan_yaml_file(file_path: Path, rel: str, violations: List[Violation]) -> N
             stack.append((indent, key))
             continue
         val = _strip_quotes(val_raw)
-        _check_config_entry(rel, ln, full_key, parent_key, val, violations, flow_sep=":")
+        _check_config_entry(rel, ln, full_key, parent_key, val, violations, flow_sep=":", safe_patterns=safe_patterns)
 
 
-def _scan_toml_file(file_path: Path, rel: str, violations: List[Violation]) -> None:
+def _scan_toml_file(
+    file_path: Path,
+    rel: str,
+    violations: List[Violation],
+    safe_patterns: Sequence[Pattern[str]] = (),
+) -> None:
     lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     section = ""
     multiline_delim = ""
@@ -465,7 +525,7 @@ def _scan_toml_file(file_path: Path, rel: str, violations: List[Violation]) -> N
             continue
         sep = _find_unquoted_sep(cleaned, "=")
         if sep <= 0:
-            _scan_url_creds(rel, ln, section or "<toml>", cleaned, violations)
+            _scan_url_creds(rel, ln, section or "<toml>", cleaned, violations, safe_patterns)
             continue
         key = _strip_quotes(cleaned[:sep].strip())
         val_raw = cleaned[sep + 1 :].strip()
@@ -477,10 +537,17 @@ def _scan_toml_file(file_path: Path, rel: str, violations: List[Violation]) -> N
             continue
         full_key = f"{section}.{key}" if section else key
         parent_key = section.rsplit(".", 1)[-1] if section else ""
-        _check_config_entry(rel, ln, full_key, parent_key, _strip_quotes(val_raw), violations, flow_sep="=")
+        _check_config_entry(
+            rel, ln, full_key, parent_key, _strip_quotes(val_raw), violations, flow_sep="=", safe_patterns=safe_patterns
+        )
 
 
-def _scan_ini_file(file_path: Path, rel: str, violations: List[Violation]) -> None:
+def _scan_ini_file(
+    file_path: Path,
+    rel: str,
+    violations: List[Violation],
+    safe_patterns: Sequence[Pattern[str]] = (),
+) -> None:
     lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     section = ""
     for ln, raw in enumerate(lines, start=1):
@@ -497,13 +564,13 @@ def _scan_ini_file(file_path: Path, rel: str, violations: List[Violation]) -> No
         if sep <= 0:
             sep = _find_unquoted_sep(cleaned, ":")
         if sep <= 0:
-            _scan_url_creds(rel, ln, section or "<ini>", cleaned, violations)
+            _scan_url_creds(rel, ln, section or "<ini>", cleaned, violations, safe_patterns)
             continue
         key = _strip_quotes(cleaned[:sep].strip())
         val = _strip_quotes(cleaned[sep + 1 :].strip())
         full_key = f"{section}.{key}" if section else key
         parent_key = section.rsplit(".", 1)[-1] if section else ""
-        _check_config_entry(rel, ln, full_key, parent_key, val, violations)
+        _check_config_entry(rel, ln, full_key, parent_key, val, violations, safe_patterns=safe_patterns)
 
 
 def _discover_env_and_config_files(
@@ -868,7 +935,8 @@ def _check_archived_or_destructive(
                 bad_line,
                 f"{destructive_anchor_prefix}:{rel_sec}",
                 f"Unapproved destructive operation in {destructive_label} '{rel_sec}'",
-                "Add `# guardrail-allow: destructive-ddl` if intentional, then Run: python scripts/guardrails/check_runner.py --fix",
+                "If brand-new unmerged migration and intentional, add `# guardrail-allow: destructive-ddl` "
+                "(never edit deployed migrations; initialize legacy checksums once with --update-baseline)",
             )
         )
     return rel_sec
@@ -969,6 +1037,7 @@ def scan_config_and_migrations(
     sec_root = security_root if security_root is not None else project_root
     g_dir = guardrails_dir if guardrails_dir is not None else GUARDRAILS_DIR
     real_root = sec_root.resolve()
+    safe_patterns = load_secret_safe_patterns(sec_root)
     violations: List[Violation] = []
     checked = 0
 
@@ -976,18 +1045,18 @@ def scan_config_and_migrations(
     for env_file in env_files:
         checked += 1
         rel = normalize_path(os.path.relpath(str(env_file), str(sec_root)))
-        _scan_env_file(env_file, rel, violations)
+        _scan_env_file(env_file, rel, violations, safe_patterns)
 
     for cfg in config_files:
         checked += 1
         rel = normalize_path(os.path.relpath(str(cfg), str(sec_root)))
         ext = cfg.suffix.lower()
         if ext in {".yml", ".yaml"}:
-            _scan_yaml_file(cfg, rel, violations)
+            _scan_yaml_file(cfg, rel, violations, safe_patterns)
         elif ext == ".toml":
-            _scan_toml_file(cfg, rel, violations)
+            _scan_toml_file(cfg, rel, violations, safe_patterns)
         else:
-            _scan_ini_file(cfg, rel, violations)
+            _scan_ini_file(cfg, rel, violations, safe_patterns)
 
     manifest = _load_migration_manifest(g_dir / "baselines" / "migrations.checksums.txt")
     matched_manifest_keys: Set[str] = set()
@@ -1092,7 +1161,8 @@ def scan_config_and_migrations(
                     1,
                     f"mig-deleted:{archived}",
                     f"Archived migration deleted: {archived}",
-                    "Restore archived migration or update migrations.checksums.txt; Run: python scripts/guardrails/check_runner.py --fix",
+                    "Restore archived migration file (or manually remove intentionally retired entry from "
+                    "scripts/guardrails/baselines/migrations.checksums.txt)",
                 )
             )
 
@@ -1100,6 +1170,10 @@ def scan_config_and_migrations(
 
 
 def run_self_test() -> int:
+    assert not is_plaintext_secret_value("ENC=(abc)") and is_plaintext_secret_value("plain99")
+    assert _is_non_secret_key("token_provider") and not _is_non_secret_key("provider_secret")
+    assert parse_cli_args(["--fix"], allow_runner_flags=False, allow_baseline_flags=True).fix
+    # guardrails:selftest-full-start
     tmp_dir = Path(tempfile.mkdtemp(prefix="check-config-mig-py-"))
     try:
         # 1. Config & .env plaintext secrets, URL creds, docker-compose/YAML block scalars/lists, INI, gitignore
@@ -1131,6 +1205,11 @@ def run_self_test() -> int:
 
         # Config YAML: block scalars, docker-compose list env, ${VAR:-...}, !ENV, Jinja, numeric password,
         # and provider/cookie/column secrets (must NOT be over-excluded!)
+        (repo / ".guardrails").mkdir(parents=True)
+        (repo / ".guardrails" / "manifest.json").write_text(
+            '{"secretSafePatterns": ["^MYCORP_SEC:[A-Za-z0-9_-]+$"]}\n',
+            encoding="utf-8",
+        )
         (repo / "config" / "app.yml").write_text(
             "\n".join([
                 "auth:",
@@ -1140,6 +1219,11 @@ def run_self_test() -> int:
                 "  secret_key: ${APP_SECRET}",
                 "  api_key: changeme",
                 '  encryption_key: "ENC(abcdef)"',
+                '  eq_empty_secret: "ENC=()"',
+                '  eq_secret: "ENC=(abc123)"',
+                "  sm4_secret: SM4(deadbeef)",
+                "  kms_secret: kms://prod/key",
+                "  corp_secret: MYCORP_SEC:prod_01",
                 "  private_key: <inject-at-runtime>",
                 "  token_url: https://svc:urlSecret99@auth.example.com/tok",
                 "  nested: { signing_key: inlineYamlSecret99 }",
@@ -1284,6 +1368,11 @@ def run_self_test() -> int:
             "config-key:services.db.environment.API_KEY",
             "config-key:services.db.environment.JINJA_SECRET",
             "config-key:services.db.environment.SAFE_ENV_REF",
+            "config-key:auth.eq_empty_secret",
+            "config-key:auth.eq_secret",
+            "config-key:auth.sm4_secret",
+            "config-key:auth.kms_secret",
+            "config-key:auth.corp_secret",
             "config-key:app.https",
             "django-dup:0001",
         ):
@@ -1383,14 +1472,14 @@ def run_self_test() -> int:
             raise AssertionError("fix_migration_manifest must not archive unapproved destructive migration")
         if not parse_cli_args(["--fix"], allow_runner_flags=False, allow_baseline_flags=True).fix:
             raise AssertionError("parse_cli_args should accept --fix")
-
-        print(f"[PASS] {UNIT_NAME} self-test OK")
-        return 0
     except Exception as exc:  # noqa: BLE001
         print(f"[FAIL] {UNIT_NAME}-self-test — {exc}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    # guardrails:selftest-full-end
+    print(f"[PASS] {UNIT_NAME} self-test OK")
+    return 0
 
 
 def main() -> int:
@@ -1405,7 +1494,11 @@ def main() -> int:
     project_root = GUARDRAILS_DIR.parent.parent
     security_root = find_git_root(GUARDRAILS_DIR, project_root)
     ratchet = BaselineRatchet(GUARDRAILS_DIR / "baselines" / f"{UNIT_NAME}.baseline.txt")
-    violations, checked = scan_config_and_migrations(project_root, security_root, GUARDRAILS_DIR)
+    try:
+        violations, checked = scan_config_and_migrations(project_root, security_root, GUARDRAILS_DIR)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
 
     if opts.update_baseline:
         bootstrap_migration_manifest(project_root, security_root, GUARDRAILS_DIR)

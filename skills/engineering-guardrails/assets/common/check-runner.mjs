@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @guardrails-version 3.0.0
+// @guardrails-version 3.1.0
 // @guardrails-managed
 /** Zero-dependency guardrail runner & helpers for Node >= 18 (`scripts/guardrails/check-runner.mjs`). */
 import fs from 'node:fs';
@@ -266,7 +266,7 @@ export function parseCliArgs(
   argv = process.argv.slice(2),
   { allowRunnerFlags = true, allowBaselineFlags = true } = {},
 ) {
-  const opts = { selfTest: false, updateBaseline: false, pruneResolved: false, fix: false, warn: false, only: null, checksDir: null };
+  const opts = { selfTest: false, updateBaseline: false, pruneResolved: false, fix: false, warn: false, enforce: false, only: null, checksDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-test') opts.selfTest = true;
@@ -274,6 +274,7 @@ export function parseCliArgs(
     else if (arg === '--prune-resolved' && allowBaselineFlags) opts.pruneResolved = true;
     else if (arg === '--fix' && allowBaselineFlags) opts.fix = true;
     else if (arg === '--warn' && allowRunnerFlags) opts.warn = true;
+    else if (arg === '--enforce' && allowRunnerFlags) opts.enforce = true;
     else if (arg === '--only' && allowRunnerFlags) {
       if (++i >= argv.length) throw new Error('--only requires value');
       opts.only = argv[i];
@@ -282,6 +283,7 @@ export function parseCliArgs(
       opts.checksDir = path.resolve(argv[i]);
     } else throw new Error(`Unsupported or unknown argument: ${arg}`);
   }
+  if (opts.warn && opts.enforce) throw new Error('--warn and --enforce cannot be used together');
   return opts;
 }
 
@@ -416,6 +418,9 @@ export function runChecks(checkFiles, forwardedArgs = [], { capture = false, tim
 }
 
 async function runInternalSelfTest() {
+  if (!parseCliArgs(['--enforce']).enforce) throw new Error('CLI --enforce parse failed');
+  if (!redactSecrets('password=abc123').includes('<REDACTED>')) throw new Error('Smoke redaction failed');
+  // guardrails:selftest-full-start
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-runner-mjs-'));
   try {
     const [oa, st, gg, gh, aw, jw, hdr, ftr] = [
@@ -483,14 +488,15 @@ async function runInternalSelfTest() {
     fs.mkdirSync(checksDir);
     fs.writeFileSync(path.join(checksDir, 'check-pass.mjs'), "console.log('[PASS] ok');\n", 'utf8');
     if ((await runChecks(discoverChecks(checksDir), [])).code !== 0) throw new Error('Run failed');
-    console.log('[PASS] check-runner.mjs internal self-test verified');
-    return 0;
   } catch (err) {
     console.error(`[FAIL] check-runner.mjs self-test — ${err.message}`);
     return 1;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  // guardrails:selftest-full-end
+  console.log('[PASS] check-runner.mjs internal self-test verified');
+  return 0;
 }
 
 async function main() {
@@ -523,7 +529,7 @@ async function main() {
     ];
     const res = await runChecks(checks, forwarded);
     if (res.code === 0) console.log(`[PASS] check-runner.mjs (${checks.length} check(s) passed)`);
-    else if (res.code === 1 && (opts.warn || readManifest(securityRoot ?? defaultRoot).mode === 'warn')) {
+    else if (res.code === 1 && !opts.enforce && (opts.warn || readManifest(securityRoot ?? defaultRoot).mode === 'warn')) {
       console.log('[WARN] guardrails running in warn mode (violations reported, exit 0)');
       process.exit(0);
     }

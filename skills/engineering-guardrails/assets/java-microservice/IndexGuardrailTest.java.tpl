@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Test;
  * Verifies engineering-index.md line budget, relative links, golden-paths, and manifest counters.
  * Supports -Dguardrails.fix=true and -Dguardrails.mode=warn (or .guardrails/manifest.json).
  *
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  */
 public class IndexGuardrailTest {

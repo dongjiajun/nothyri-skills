@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * @guardrails-version 3.0.0
+ * @guardrails-version 3.1.0
  * @guardrails-managed
  * Minimal BaselineRatchet starter (`scripts/guardrails/checks/check-env-parity.mjs`).
  * Verifies process.env / import.meta.env keys against .env.example and scans .env* for secrets.
@@ -18,12 +18,15 @@ import {
   isWithinRoot,
   normalizePath,
   parseCliArgs,
+  readManifest,
   splitLines,
 } from '../check-runner.mjs';
 
 const UNIT_NAME = 'check-env-parity';
 const SRC_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
-const CANDIDATE_SRC_DIRS = ['src', 'app', 'pages', 'lib', 'server', 'api', 'components'];
+const CANDIDATE_SRC_DIRS = [
+  'src', 'app', 'pages', 'lib', 'server', 'api', 'components', 'utils', 'shared', 'workers', 'functions', 'config',
+];
 const WORKSPACE_ROOT_DIRS = ['apps', 'packages', 'services', 'libs'];
 const TEST_DIR_NAMES = new Set(['__tests__', 'tests', 'test']);
 const TEST_FILE_RE = /\.(?:test|spec)\.[^.]+$/i;
@@ -48,14 +51,23 @@ const NON_SECRET_BOOL_PREFIX_RE = /(?:^|[_-])(?:allow|enable|disable|require|use
 const NON_SECRET_SUFFIX_RE = new RegExp(
   '[_-](?:header|param|query|prefix|suffix|ttl|timeout|expire|expiration|seconds|millis|ms'
     + '|minutes|hours|days|type|alg|algorithm|format|mode|strategy|encoder|issuer|subject'
-    + '|audience|name|path|file|location|url|uri|endpoint|enabled|disabled|required|length|size|count)$',
+    + '|audience|provider|name|path|file|location|url|uri|endpoint|enabled|disabled|required|length|size|count)$',
   'i',
 );
 const URL_CRED_RE = /:\/\/[^/\s:@"']*:([^/\s@"']+)@/g;
 const PLACEHOLDER_WORD_RE = /^(?:changeme|change_me|your_.*|placeholder|example)$/i;
+const SAFE_SECRET_WRAPPER_RE = /^(?:ENC|DEC|CIPHER|ENCRYPT(?:ED)?|SM4|AES|RSA|KMS|VAULT)\s*=?\s*(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|\{[^}\r\n]*\})$/i;
+const SAFE_SECRET_SCHEME_RE = /^(?:(?:kms|vault|sm|secretsmanager|aws-sm|gcp-sm|azure-kv|nacos|apollo):\/\/|ref\+[a-z0-9_-]+:\/\/|arn:aws:(?:secretsmanager|kms|ssm):)\S+$/i;
 
 const STD_RUNTIME_VARS = new Set([
   'NODE_ENV', 'CI', 'PORT', 'HOST', 'HOME', 'PATH', 'PWD', 'TZ', 'DEBUG', 'MODE', 'BASE_URL', 'DEV', 'PROD', 'SSR',
+  'USER', 'USERNAME', 'SHELL', 'TERM', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA',
+  'USERPROFILE', 'HOSTNAME', 'NO_COLOR', 'FORCE_COLOR', 'COLORTERM', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  'ALL_PROXY', 'NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'INIT_CWD', 'npm_package_version', 'npm_package_name',
+  'npm_lifecycle_event', 'NEXT_RUNTIME', 'NEXT_PHASE', 'VERCEL', 'VERCEL_ENV', 'VERCEL_URL', 'VERCEL_REGION',
+  'GITHUB_ACTIONS', 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_REPOSITORY', 'GITLAB_CI', 'AWS_REGION',
+  'AWS_DEFAULT_REGION', 'AWS_EXECUTION_ENV', 'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT',
+  'POD_NAME', 'POD_NAMESPACE',
 ]);
 
 const REGEX_PRE_WORDS = new Set([
@@ -653,11 +665,65 @@ function stripOuterQuotes(raw) {
   return s;
 }
 
-function isPlaintextEnvValue(rawVal, alreadyUnquoted = false) {
+function loadEnvIgnoreMatcher(securityRoot) {
+  const raw = readManifest(securityRoot).envIgnoreVars;
+  if (!Array.isArray(raw)) return () => false;
+  const exact = new Set();
+  const prefixes = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const s = item.trim();
+    if (!s) continue;
+    if (s.endsWith('*')) {
+      const prefix = s.slice(0, -1);
+      if (prefix) prefixes.push(prefix);
+    } else {
+      exact.add(s);
+    }
+  }
+  return (key) => exact.has(key) || prefixes.some((p) => key.startsWith(p));
+}
+
+function loadExtraSrcDirs(securityRoot) {
+  const raw = readManifest(securityRoot).srcDirs;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = normalizePath(item.trim()).replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+    if (clean && !path.isAbsolute(clean) && !clean.split('/').includes('..') && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function loadSecretSafePatterns(securityRoot) {
+  const raw = readManifest(securityRoot).secretSafePatterns;
+  if (!Array.isArray(raw)) return [];
+  const compiled = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    try {
+      compiled.push(new RegExp(item.trim()));
+    } catch (err) {
+      throw new Error(`Invalid regex in .guardrails/manifest.json secretSafePatterns: ${item.trim()} (${err.message})`);
+    }
+  }
+  return compiled;
+}
+
+function isPlaintextEnvValue(rawVal, alreadyUnquoted = false, safePatterns = []) {
   const s = alreadyUnquoted ? rawVal.trim() : stripOuterQuotes(stripEnvComment(rawVal));
   if (!s || /^(null|~|true|false|yes|no|none)$/i.test(s)) return false;
   if (PLACEHOLDER_WORD_RE.test(s)) return false;
-  if ((s.startsWith('<') && s.endsWith('>')) || (s.startsWith('ENC(') && s.endsWith(')')) || s.startsWith('{cipher}')) {
+  if (
+    (s.startsWith('<') && s.endsWith('>'))
+    || s.startsWith('{cipher}')
+    || SAFE_SECRET_WRAPPER_RE.test(s)
+    || SAFE_SECRET_SCHEME_RE.test(s)
+    || safePatterns.some((rx) => rx.test(s))
+  ) {
     return false;
   }
   if (!s.includes('${')) return true;
@@ -695,12 +761,12 @@ function isPlaintextEnvValue(rawVal, alreadyUnquoted = false) {
       let afterColon = s.slice(colonIdx + 1, pos);
       if (!afterColon.startsWith('?')) {
         if (/^[-+=]/.test(afterColon)) afterColon = afterColon.slice(1);
-        if (isPlaintextEnvValue(stripOuterQuotes(afterColon), true)) return true;
+        if (isPlaintextEnvValue(stripOuterQuotes(afterColon), true, safePatterns)) return true;
       }
     } else {
       const inner = s.slice(start + 2, pos);
       const dashMatch = inner.match(/^[A-Za-z_][A-Za-z0-9_]*([-+=?])([\s\S]*)$/);
-      if (dashMatch && dashMatch[1] !== '?' && isPlaintextEnvValue(stripOuterQuotes(dashMatch[2]), true)) {
+      if (dashMatch && dashMatch[1] !== '?' && isPlaintextEnvValue(stripOuterQuotes(dashMatch[2]), true, safePatterns)) {
         return true;
       }
     }
@@ -714,7 +780,10 @@ function isPlaintextEnvValue(rawVal, alreadyUnquoted = false) {
   return Boolean(cleaned);
 }
 
-export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
+export function scanEnvParity(projectRoot, securityRoot = projectRoot, safePatterns = null) {
+  const activeSafePatterns = safePatterns ?? loadSecretSafePatterns(securityRoot);
+  const isIgnoredEnvVar = loadEnvIgnoreMatcher(securityRoot);
+  const srcDirCandidates = Array.from(new Set([...CANDIDATE_SRC_DIRS, ...loadExtraSrcDirs(securityRoot)]));
   const normProject = path.resolve(projectRoot);
   const realRoot = fs.realpathSync(securityRoot);
   const violations = [];
@@ -748,7 +817,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
   for (const scanDir of sourceScanDirs) {
     const declared = getDeclaredKeys(scanDir);
     const srcFiles = [];
-    for (const cand of CANDIDATE_SRC_DIRS) {
+    for (const cand of srcDirCandidates) {
       walkSourceFiles(path.join(scanDir, cand), realRoot, scopeSet, srcFiles);
     }
     srcFiles.sort();
@@ -760,14 +829,14 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
       const rel = normalizePath(path.relative(securityRoot, file));
       const rawText = fs.readFileSync(file, 'utf8');
       for (const ref of extractEnvRefs(rawText)) {
-        if (!STD_RUNTIME_VARS.has(ref.key) && !declared.has(ref.key)) {
+        if (!STD_RUNTIME_VARS.has(ref.key) && !isIgnoredEnvVar(ref.key) && !declared.has(ref.key)) {
           violations.push({
             ruleId: 'env-missing-example',
             relPath: rel,
             line: ref.line,
             anchor: `env-missing:${ref.key}`,
             message: `Env var '${ref.key}' is missing from .env.example`,
-            fix: `Document ${ref.key}= in .env.example or run: node scripts/guardrails/check-runner.mjs --fix`,
+            fix: `Document ${ref.key}= in .env.example (or add to .guardrails/manifest.json#envIgnoreVars if runtime-only)`,
           });
         }
       }
@@ -805,7 +874,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
       if (!m) {
         const cleanedLine = stripEnvComment(lines[i]);
         for (const um of cleanedLine.matchAll(URL_CRED_RE)) {
-          if (isPlaintextEnvValue(um[1], true)) {
+          if (isPlaintextEnvValue(um[1], true, activeSafePatterns)) {
             violations.push({
               ruleId: 'env-url-credential',
               relPath: rel,
@@ -822,7 +891,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
       const key = m[1];
       const rawVal = lines[i].slice(lines[i].indexOf('=') + 1);
       const unquoted = stripOuterQuotes(stripEnvComment(rawVal));
-      if (!isNonSecretEnvKey(key) && SENSITIVE_ENV_KEY_RE.test(key) && isPlaintextEnvValue(rawVal)) {
+      if (!isNonSecretEnvKey(key) && SENSITIVE_ENV_KEY_RE.test(key) && isPlaintextEnvValue(rawVal, false, activeSafePatterns)) {
         violations.push({
           ruleId: 'env-plaintext-secret',
           relPath: rel,
@@ -834,7 +903,7 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
         continue;
       }
       for (const um of unquoted.matchAll(URL_CRED_RE)) {
-        if (isPlaintextEnvValue(um[1], true)) {
+        if (isPlaintextEnvValue(um[1], true, activeSafePatterns)) {
           violations.push({
             ruleId: 'env-url-credential',
             relPath: rel,
@@ -853,6 +922,16 @@ export function scanEnvParity(projectRoot, securityRoot = projectRoot) {
 }
 
 function runSelfTest() {
+  if (isPlaintextEnvValue('ENC=(abc)') || !isPlaintextEnvValue('plain99')) {
+    throw new Error('isPlaintextEnvValue smoke check failed');
+  }
+  if (!isNonSecretEnvKey('TOKEN_PROVIDER') || isNonSecretEnvKey('PROVIDER_SECRET')) {
+    throw new Error('isNonSecretEnvKey smoke check failed');
+  }
+  if (!parseCliArgs(['--fix'], { allowRunnerFlags: false, allowBaselineFlags: true }).fix) {
+    throw new Error('parseCliArgs --fix smoke check failed');
+  }
+  // guardrails:selftest-full-start
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-env-parity-'));
   try {
     // 1. Non-git repo: missing env var, plaintext secret, numeric secret, URL cred,
@@ -871,6 +950,11 @@ function runSelfTest() {
         'COOKIE_SECRET=cookie_secret_val',
         'COLUMN_ENCRYPTION_KEY=col_enc_val',
         'ENC_SECRET="ENC(abcdef)"',
+        'ENC_EQ_EMPTY_SECRET="ENC=()"',
+        'ENC_EQ_SECRET="ENC=(abc123)"',
+        'SM4_SECRET=SM4(deadbeef)',
+        'VAULT_SECRET=vault://secret/app',
+        'CUSTOM_CORP_SECRET=MYCORP_SEC:prod_01',
         'CIPHER_SECRET={cipher}AQB123',
         'FALLBACK_OK_SECRET=${OPT_SECRET:-}',
         'FALLBACK_PLACEHOLDER_SECRET=${OPT_SECRET:-changeme}',
@@ -903,6 +987,12 @@ function runSelfTest() {
     fs.writeFileSync(path.join(basicRepo, 'src', 'app.spec.tsx'), 'export const s = process.env.SPEC_FILE_ONLY;\n', 'utf8');
     fs.writeFileSync(path.join(basicRepo, 'src', '__tests__', 'helper.ts'), 'export const h = process.env.DIR_TEST_ONLY;\n', 'utf8');
 
+    fs.mkdirSync(path.join(basicRepo, '.guardrails'), { recursive: true });
+    fs.writeFileSync(
+      path.join(basicRepo, '.guardrails', 'manifest.json'),
+      JSON.stringify({ secretSafePatterns: ['^MYCORP_SEC:[A-Za-z0-9_-]+$'] }),
+      'utf8',
+    );
     const first = scanEnvParity(basicRepo);
     const missingAnchors = new Set(first.violations.filter((v) => v.ruleId === 'env-missing-example').map((v) => v.anchor));
     for (const expected of [
@@ -952,6 +1042,11 @@ function runSelfTest() {
       'env-key:HEADER_API_KEY',
       'env-key:MYSQL_ALLOW_EMPTY_PASSWORD',
       'env-key:ENC_SECRET',
+      'env-key:ENC_EQ_EMPTY_SECRET',
+      'env-key:ENC_EQ_SECRET',
+      'env-key:SM4_SECRET',
+      'env-key:VAULT_SECRET',
+      'env-key:CUSTOM_CORP_SECRET',
       'env-key:CIPHER_SECRET',
       'env-key:FALLBACK_OK_SECRET',
       'env-key:FALLBACK_PLACEHOLDER_SECRET',
@@ -1127,15 +1222,15 @@ function runSelfTest() {
     if (scanEnvParity(emptyRepo).checkedCount !== 0) {
       throw new Error('Expected 0 checkedCount on empty repo');
     }
-
-    console.log(`[PASS] ${UNIT_NAME} self-test OK`);
-    return 0;
   } catch (err) {
     console.error(`[FAIL] ${UNIT_NAME}-self-test — ${err.message}`);
     return 1;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  // guardrails:selftest-full-end
+  console.log(`[PASS] ${UNIT_NAME} self-test OK`);
+  return 0;
 }
 
 function main() {
@@ -1152,7 +1247,14 @@ function main() {
   const projectRoot = path.resolve(guardrailsDir, '..', '..');
   const securityRoot = findGitRoot(guardrailsDir, projectRoot);
   const ratchet = new BaselineRatchet(path.join(guardrailsDir, 'baselines', `${UNIT_NAME}.baseline.txt`));
-  const { violations, checkedCount } = scanEnvParity(projectRoot, securityRoot);
+  let scanRes;
+  try {
+    scanRes = scanEnvParity(projectRoot, securityRoot);
+  } catch (err) {
+    console.error(`[ERROR] ${err.message}`);
+    process.exit(2);
+  }
+  const { violations, checkedCount } = scanRes;
 
   if (opts.updateBaseline) {
     ratchet.writeBaseline(violations);

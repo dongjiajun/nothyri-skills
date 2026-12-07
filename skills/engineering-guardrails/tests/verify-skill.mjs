@@ -2,7 +2,7 @@
 /**
  * Cross-platform self-verifier, ArchUnit + Java 11 compile test, Java behavioral tests, E2E suite, and junctions.
  * Usage:
- *   node tests/verify-skill.mjs [--self-test] [--check-links] [--install-links]
+ *   node tests/verify-skill.mjs [--self-test] [--check-links] [--install-links] [--skip-java]
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -33,7 +33,7 @@ function getTargetDirs(homeDir = os.homedir()) {
     path.join(homeDir, '.agents', 'skills', 'engineering-guardrails'),
     path.join(homeDir, '.gemini', 'config', 'skills', 'engineering-guardrails'),
   ];
-  for (const parent of [path.join(homeDir, '.claude'), path.join(homeDir, '.codex')]) {
+  for (const parent of [path.join(homeDir, '.claude'), path.join(homeDir, '.codex'), path.join(homeDir, '.cursor')]) {
     if (fs.existsSync(parent)) {
       targets.push(path.join(parent, 'skills', 'engineering-guardrails'));
     }
@@ -145,7 +145,11 @@ function writeJavaStubs(srcRoot) {
       + '  public static void fail(String m) { throw new AssertionError(m); }\n}\n',
     'com/tngtech/archunit/base/DescribedPredicate.java':
       'package com.tngtech.archunit.base;\npublic abstract class DescribedPredicate<T> {\n'
-      + '  protected DescribedPredicate(String desc) {}\n  public abstract boolean test(T input);\n}\n',
+      + '  protected DescribedPredicate(String desc) {}\n  public abstract boolean test(T input);\n'
+      + '  public DescribedPredicate<T> and(DescribedPredicate<? super T> other) { return this; }\n'
+      + '  public static <T> DescribedPredicate<T> not(DescribedPredicate<? super T> p) {\n'
+      + '    return new DescribedPredicate<T>("not") { @Override public boolean test(T input) { return !p.test(input); } };\n'
+      + '  }\n}\n',
     'com/tngtech/archunit/core/domain/JavaAnnotation.java':
       'package com.tngtech.archunit.core.domain; import java.util.Optional;\n'
       + 'public interface JavaAnnotation<OWNER> { Optional<Object> get(String property); }\n',
@@ -258,7 +262,7 @@ function writeJavaStubs(srcRoot) {
       + '    public void check(JavaClasses classes) {}\n'
       + '  }\n}\n',
     'com/tngtech/archunit/library/Architectures.java':
-      'package com.tngtech.archunit.library; import com.tngtech.archunit.core.domain.JavaClasses; import com.tngtech.archunit.lang.ArchRule;\n'
+      'package com.tngtech.archunit.library; import com.tngtech.archunit.base.DescribedPredicate; import com.tngtech.archunit.core.domain.*; import com.tngtech.archunit.lang.ArchRule;\n'
       + 'public final class Architectures {\n'
       + '  public static LayeredArchitecture layeredArchitecture() { return new LayeredArchitecture(); }\n'
       + '  public static final class LayeredArchitecture implements ArchRule {\n'
@@ -266,6 +270,7 @@ function writeJavaStubs(srcRoot) {
       + '    public LayeredArchitecture withOptionalLayers(boolean optional) { return this; }\n'
       + '    public LayeredArchitecture layer(String name) { return this; }\n'
       + '    public LayeredArchitecture definedBy(String... pkgs) { return this; }\n'
+      + '    public LayeredArchitecture definedBy(DescribedPredicate<? super JavaClass> p) { return this; }\n'
       + '    public LayeredArchitecture whereLayer(String name) { return this; }\n'
       + '    public LayeredArchitecture mayNotBeAccessedByAnyLayer() { return this; }\n'
       + '    public LayeredArchitecture mayOnlyBeAccessedByLayers(String... layers) { return this; }\n'
@@ -276,6 +281,11 @@ function writeJavaStubs(srcRoot) {
     'com/tngtech/archunit/library/freeze/FreezingArchRule.java':
       'package com.tngtech.archunit.library.freeze; import com.tngtech.archunit.lang.ArchRule;\n'
       + 'public final class FreezingArchRule { public static ArchRule freeze(ArchRule r) { return r; } }\n',
+    'com/tngtech/archunit/library/freeze/StoreInitializationException.java':
+      'package com.tngtech.archunit.library.freeze;\n'
+      + 'public class StoreInitializationException extends RuntimeException {\n'
+      + '  private static final long serialVersionUID = 1L;\n'
+      + '  public StoreInitializationException(String msg) { super(msg); }\n}\n',
   };
   const created = [];
   for (const [rel, body] of Object.entries(files)) {
@@ -287,7 +297,7 @@ function writeJavaStubs(srcRoot) {
   return created;
 }
 
-function checkJavaTemplates() {
+function checkJavaTemplates(pyBin) {
   const javaDir = path.join(REPO_ROOT, 'assets', 'java-microservice');
   const retiredRepoTpl = path.join(javaDir, 'RepoGuardrailTest.java.tpl');
   if (fs.existsSync(retiredRepoTpl)) {
@@ -310,8 +320,8 @@ function checkJavaTemplates() {
     if (/\bimport\s+java\.net\.http\./.test(raw) || raw.includes('Files.readString(')) {
       throw new Error(`${tplName} imports JDK 11+ only API (breaks JDK 8 compatibility)`);
     }
-    if (!raw.includes('@guardrails-version 3.0.0') || !raw.includes('@guardrails-managed')) {
-      throw new Error(`${tplName} missing @guardrails-version 3.0.0 or @guardrails-managed`);
+    if (!raw.includes('@guardrails-version 3.1.0') || !raw.includes('@guardrails-managed')) {
+      throw new Error(`${tplName} missing @guardrails-version 3.1.0 or @guardrails-managed`);
     }
     splitLines(raw).forEach((l, i) => {
       if (l.length > MAX_CODE_LINE_LEN) throw new Error(`${tplName}:${i + 1} exceeds ${MAX_CODE_LINE_LEN} chars (${l.length})`);
@@ -409,6 +419,7 @@ function checkJavaTemplates() {
         'import com.tngtech.archunit.base.DescribedPredicate;',
         'import com.tngtech.archunit.core.domain.*;',
         'import com.tngtech.archunit.lang.*;',
+        'import com.tngtech.archunit.library.freeze.StoreInitializationException;',
         'import java.lang.reflect.Method;',
         'import java.util.*;',
         'public class ArchitectureGuardrailBehavioralTest {',
@@ -514,6 +525,26 @@ function checkJavaTemplates() {
         '        @Override public void check(JavaClasses classes) { throw new AssertionError("synthetic arch violation"); }',
         '      };',
         '      checkRule.invoke(null, failingRule, new JavaClasses() {});',
+        '      return;',
+        '    }',
+        '    if (args.length > 0 && "warn-store".equals(args[0])) {',
+        '      Method checkRule = ArchitectureGuardrailTest.class.getDeclaredMethod(',
+        '        "checkRule", ArchRule.class, JavaClasses.class);',
+        '      checkRule.setAccessible(true);',
+        '      ArchRule storeRule = new ArchRule() {',
+        '        @Override public void check(JavaClasses classes) { throw new StoreInitializationException("allowStoreCreation=false"); }',
+        '      };',
+        '      checkRule.invoke(null, storeRule, new JavaClasses() {});',
+        '      return;',
+        '    }',
+        '    if (args.length > 0 && "warn-npe".equals(args[0])) {',
+        '      Method checkRule = ArchitectureGuardrailTest.class.getDeclaredMethod(',
+        '        "checkRule", ArchRule.class, JavaClasses.class);',
+        '      checkRule.setAccessible(true);',
+        '      ArchRule npeRule = new ArchRule() {',
+        '        @Override public void check(JavaClasses classes) { throw new NullPointerException("real bug"); }',
+        '      };',
+        '      checkRule.invoke(null, npeRule, new JavaClasses() {});',
         '      return;',
         '    }',
         '    ArchCondition<JavaMethod> cond = loadCondition();',
@@ -665,10 +696,31 @@ function checkJavaTemplates() {
     if (!`${archWarnRes.stdout}${archWarnRes.stderr}`.includes('[WARN]')) {
       throw new Error(`Expected [WARN] in ArchitectureGuardrailTest warn mode: ${archWarnRes.stdout}`);
     }
-    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (@Transactional NOT_SUPPORTED/NEVER, @GetExchange, 1/2/3/4-hop, cycles, warn mode)');
+    const storeWarnRes = runSubprocess(
+      'java',
+      ['-Dguardrails.mode=warn', '-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest', 'warn-store'],
+      tmp,
+      'java Arch StoreInitializationException warn check',
+    );
+    if (!`${storeWarnRes.stdout}${storeWarnRes.stderr}`.includes('[WARN]')) {
+      throw new Error(`Expected [WARN] for StoreInitializationException in warn mode: ${storeWarnRes.stdout}`);
+    }
+    const npeWarnFail = runSubprocess(
+      'java',
+      ['-Dguardrails.mode=warn', '-cp', out11, 'com.example.guardrails.ArchitectureGuardrailBehavioralTest', 'warn-npe'],
+      tmp,
+      'java Arch NPE still fails in warn mode',
+      null,
+      false,
+    );
+    if (npeWarnFail.status === 0) {
+      throw new Error('Expected NullPointerException to fail even in warn mode');
+    }
+    console.log('[PASS] ArchitectureGuardrailTest behavioral suite (@Transactional NOT_SUPPORTED/NEVER, @GetExchange, 1/2/3/4-hop, cycles, warn & store fallback)');
 
     runJavaBehavioralSuite(tmp, out11);
-    console.log('[PASS] Modular Java behavioral suite (Index, ConfigSecret, Migration, --fix, --warn) verified');
+    console.log('[PASS] Modular Java behavioral suite (Index, ConfigSecret, Migration bootstrap/--fix, --warn) verified');
+    verifyCrossLanguageSecretParity(pyBin, out11);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -712,6 +764,14 @@ function runJavaBehavioralSuite(sandbox, outDir) {
       '  headerToken: X-Camel-Token',
       '  token-header: X-Auth-Token',
       '  secret: ENC(abcdef)',
+      '  eq-empty-secret: "ENC=()"',
+      '  eq-secret: "ENC=(abc123+/=)"',
+      '  bracket-secret: ENC[xyz]',
+      '  sm4-secret: SM4(deadbeef)',
+      '  cipher-eq-secret: CIPHER=(xyz)',
+      '  kms-wrap-secret: KMS(alias/prod)',
+      '  kms-uri-secret: kms://prod/db',
+      '  vault-uri-secret: vault://secret/db#pw',
       '  cipher-secret: "{cipher}deadbeef"',
       '  header: Bearer ${AUTH_TOKEN} # runtime',
       'jwt:',
@@ -720,7 +780,8 @@ function runJavaBehavioralSuite(sandbox, outDir) {
       '  password: prose_inside_block_scalar',
       'spring:',
       '  datasource:',
-      '    password: ${DB_PASSWORD:} # env var',
+      '    url: jdbc:mysql://u:ENC=(abc)@host/db',
+      '    password: ${DB_PASSWORD:ENC=(abc)} # env/cipher fallback',
       '    password-encoder: bcrypt',
       '  secret:',
       '---',
@@ -762,6 +823,32 @@ function runJavaBehavioralSuite(sandbox, outDir) {
   runCase(validRepo, 'index', true);
   runCase(validRepo, 'config', true);
   runCase(validRepo, 'migration', true);
+
+  // Scenario A2: custom secretSafePatterns in .guardrails/manifest.json + fail-closed invalid regex
+  const customSafeRepo = path.join(sandbox, 'java-custom-safe');
+  fs.mkdirSync(path.join(customSafeRepo, '.guardrails'), { recursive: true });
+  fs.mkdirSync(path.join(customSafeRepo, 'src', 'main', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(customSafeRepo, 'pom.xml'), '<project/>\n', 'utf8');
+  fs.writeFileSync(
+    path.join(customSafeRepo, '.guardrails', 'manifest.json'),
+    JSON.stringify({ secretSafePatterns: ['^MYCORP_SEC:[A-Za-z0-9_-]+$'] }),
+    'utf8',
+  );
+  const customCfg = path.join(customSafeRepo, 'src', 'main', 'resources', 'application.yml');
+  fs.writeFileSync(customCfg, 'custom:\n  secret: MYCORP_SEC:prod_db_01\n', 'utf8');
+  runCase(customSafeRepo, 'config', true);
+  fs.appendFileSync(customCfg, '  bad-secret: plainLeak99\n', 'utf8');
+  const customFailOut = runCase(customSafeRepo, 'config', false);
+  if (customFailOut.includes('plainLeak99') || !customFailOut.includes('custom.bad-secret')) {
+    throw new Error(`Custom secretSafePatterns failed or leaked plaintext: ${customFailOut}`);
+  }
+  fs.writeFileSync(
+    path.join(customSafeRepo, '.guardrails', 'manifest.json'),
+    JSON.stringify({ secretSafePatterns: ['[unclosed'] }),
+    'utf8',
+  );
+  fs.writeFileSync(customCfg, 'custom:\n  secret: MYCORP_SEC:prod_db_01\n', 'utf8');
+  runCase(customSafeRepo, 'config', false);
 
   // Scenario B: config plaintext + numeric password + oauth.provider-secret + JDBC ?password= + flow [{password:...}] + allowlist scope check
   fs.appendFileSync(path.join(validRepo, 'module-a', 'src', 'main', 'resources', 'application-dev.yml'), '  redis:\n    password: redis_leak_val\n', 'utf8');
@@ -897,6 +984,102 @@ function runJavaBehavioralSuite(sandbox, outDir) {
   runCase(validRepo, 'index', false);
   const idxWarnOut = runCase(validRepo, 'index', true, ['-Dguardrails.mode=warn']);
   if (!idxWarnOut.includes('[WARN]')) throw new Error(`Expected [WARN] in Java index warn mode: ${idxWarnOut}`);
+
+  // Scenario G: Flyway -Dguardrails.bootstrap=true archives legacy destructive SQL without editing SQL,
+  // refuses when manifest already exists, and ConfigSecretGuardrailTest skips placeholders & application-example.yml
+  const bootRepo = path.join(sandbox, 'java-bootstrap-mig');
+  fs.mkdirSync(path.join(bootRepo, 'src', 'main', 'resources', 'db', 'migration'), { recursive: true });
+  fs.mkdirSync(path.join(bootRepo, 'src', 'test', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(bootRepo, 'pom.xml'), '<project/>\n', 'utf8');
+  fs.writeFileSync(
+    path.join(bootRepo, 'src', 'main', 'resources', 'db', 'migration', 'V1__legacy_cleanup.sql'),
+    'DROP TABLE legacy_tmp;\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(bootRepo, 'src', 'main', 'resources', 'application-example.yml'),
+    'spring:\n  datasource:\n    password: examplePlainValue99\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(bootRepo, 'src', 'main', 'resources', 'application.yml'),
+    'api:\n  secret: changeme\n  token: placeholder\n  key: example\n  auth-token: none\n',
+    'utf8',
+  );
+  runCase(bootRepo, 'config', true);
+  const migBootFail = runCase(bootRepo, 'migration', false);
+  if (!migBootFail.includes('-Dguardrails.bootstrap=true')) {
+    throw new Error(`Expected bootstrap guidance on unarchived destructive SQL: ${migBootFail}`);
+  }
+  const migBootOut = runCase(bootRepo, 'migration', true, ['-Dguardrails.bootstrap=true']);
+  if (!migBootOut.includes('[BOOTSTRAPPED]')) {
+    throw new Error(`Expected [BOOTSTRAPPED] output: ${migBootOut}`);
+  }
+  runCase(bootRepo, 'migration', true);
+  runCase(bootRepo, 'migration', false, ['-Dguardrails.bootstrap=true']);
+}
+
+function verifyCrossLanguageSecretParity(pyBin, javaOutDir = null) {
+  const parityBox = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-parity-'));
+  try {
+    const safeCfg = [
+      'db_password: "ENC=(corpCipher99)"',
+      'sm4_secret: "SM4(deadbeef)"',
+      'kms_secret: "kms://prod/key"',
+      'corp_secret: "MYCORP_SEC:prod_01"',
+      'api_key: changeme',
+      'auth_token: placeholder',
+      'token_provider: okta',
+    ];
+    const leakCfg = ['provider_secret: plainProviderLeak99', 'jwt_secret: plainJwtLeak99'];
+
+    const jsRepo = path.join(parityBox, 'js-parity');
+    fs.mkdirSync(path.join(jsRepo, 'scripts', 'guardrails', 'checks'), { recursive: true });
+    fs.mkdirSync(path.join(jsRepo, '.guardrails'), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'common', 'check-runner.mjs'), path.join(jsRepo, 'scripts', 'guardrails', 'check-runner.mjs'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'common', 'check-env-parity.mjs'), path.join(jsRepo, 'scripts', 'guardrails', 'checks', 'check-env-parity.mjs'));
+    fs.writeFileSync(path.join(jsRepo, '.guardrails', 'manifest.json'), JSON.stringify({ secretSafePatterns: ['^MYCORP_SEC:[A-Za-z0-9_-]+$'] }), 'utf8');
+    fs.writeFileSync(path.join(jsRepo, '.env'), safeCfg.map((l) => l.replace(/:\s*/, '=').toUpperCase().replace('=CHANGEME', '=changeme').replace('=PLACEHOLDER', '=placeholder').replace('=OKTA', '=okta').replace('="ENC=(CORPCIPHER99)"', '="ENC=(corpCipher99)"').replace('="SM4(DEADBEEF)"', '="SM4(deadbeef)"').replace('="KMS://PROD/KEY"', '="kms://prod/key"').replace('="MYCORP_SEC:PROD_01"', '="MYCORP_SEC:prod_01"')).join('\n') + '\n', 'utf8');
+    runSubprocess(process.execPath, [path.join(jsRepo, 'scripts', 'guardrails', 'checks', 'check-env-parity.mjs')], jsRepo, 'Parity JS safe');
+    fs.appendFileSync(path.join(jsRepo, '.env'), 'PROVIDER_SECRET=plainProviderLeak99\nJWT_SECRET=plainJwtLeak99\n', 'utf8');
+    const jsFail = runSubprocess(process.execPath, [path.join(jsRepo, 'scripts', 'guardrails', 'checks', 'check-env-parity.mjs')], jsRepo, 'Parity JS leak', null, false);
+    if (jsFail.status !== 1 || !`${jsFail.stdout}`.includes('PROVIDER_SECRET') || !`${jsFail.stdout}`.includes('JWT_SECRET')) {
+      throw new Error(`Parity JS missed expected leaks: ${jsFail.stdout}`);
+    }
+
+    const pyRepo = path.join(parityBox, 'py-parity');
+    fs.mkdirSync(path.join(pyRepo, 'scripts', 'guardrails', 'checks'), { recursive: true });
+    fs.mkdirSync(path.join(pyRepo, '.guardrails'), { recursive: true });
+    fs.mkdirSync(path.join(pyRepo, 'config'), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'common', 'check_runner.py'), path.join(pyRepo, 'scripts', 'guardrails', 'check_runner.py'));
+    fs.copyFileSync(path.join(REPO_ROOT, 'assets', 'common', 'check_config_and_migrations.py'), path.join(pyRepo, 'scripts', 'guardrails', 'checks', 'check_config_and_migrations.py'));
+    fs.writeFileSync(path.join(pyRepo, '.guardrails', 'manifest.json'), JSON.stringify({ secretSafePatterns: ['^MYCORP_SEC:[A-Za-z0-9_-]+$'] }), 'utf8');
+    fs.writeFileSync(path.join(pyRepo, 'config', 'app.yml'), safeCfg.join('\n') + '\n', 'utf8');
+    runSubprocess(pyBin, ['-B', path.join(pyRepo, 'scripts', 'guardrails', 'checks', 'check_config_and_migrations.py')], pyRepo, 'Parity PY safe');
+    fs.appendFileSync(path.join(pyRepo, 'config', 'app.yml'), leakCfg.join('\n') + '\n', 'utf8');
+    const pyFail = runSubprocess(pyBin, ['-B', path.join(pyRepo, 'scripts', 'guardrails', 'checks', 'check_config_and_migrations.py')], pyRepo, 'Parity PY leak', null, false);
+    if (pyFail.status !== 1 || !`${pyFail.stdout}`.includes('provider_secret') || !`${pyFail.stdout}`.includes('jwt_secret')) {
+      throw new Error(`Parity PY missed expected leaks: ${pyFail.stdout}`);
+    }
+
+    if (javaOutDir) {
+      const javaRepo = path.join(parityBox, 'java-parity');
+      fs.mkdirSync(path.join(javaRepo, '.guardrails'), { recursive: true });
+      fs.mkdirSync(path.join(javaRepo, 'src', 'main', 'resources'), { recursive: true });
+      fs.writeFileSync(path.join(javaRepo, 'pom.xml'), '<project/>\n', 'utf8');
+      fs.writeFileSync(path.join(javaRepo, '.guardrails', 'manifest.json'), JSON.stringify({ secretSafePatterns: ['^MYCORP_SEC:[A-Za-z0-9_-]+$'] }), 'utf8');
+      fs.writeFileSync(path.join(javaRepo, 'src', 'main', 'resources', 'application.yml'), safeCfg.join('\n') + '\n', 'utf8');
+      runSubprocess('java', ['-cp', javaOutDir, 'com.example.guardrails.ConfigSecretGuardrailBehavioralTest'], javaRepo, 'Parity Java safe');
+      fs.appendFileSync(path.join(javaRepo, 'src', 'main', 'resources', 'application.yml'), leakCfg.join('\n') + '\n', 'utf8');
+      const javaFail = runSubprocess('java', ['-cp', javaOutDir, 'com.example.guardrails.ConfigSecretGuardrailBehavioralTest'], javaRepo, 'Parity Java leak', null, false);
+      if (javaFail.status === 0 || !`${javaFail.stdout}${javaFail.stderr}`.includes('provider_secret') || !`${javaFail.stdout}${javaFail.stderr}`.includes('jwt_secret')) {
+        throw new Error(`Parity Java missed expected leaks: ${javaFail.stdout}\n${javaFail.stderr}`);
+      }
+    }
+    console.log(`[PASS] Cross-language secret/config parity verified (${javaOutDir ? 'JS + Python + Java' : 'JS + Python'})`);
+  } finally {
+    fs.rmSync(parityBox, { recursive: true, force: true });
+  }
 }
 
 async function verifyE2ERegressions(pyBin) {
@@ -1245,6 +1428,9 @@ async function verifyE2ERegressions(pyBin) {
     fs.writeFileSync(path.join(fwNode, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'warn', counters: { ts: 'src/*.ts' } }), 'utf8');
     const fnManifestWarn = runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs')], fwNode, 'JS manifest warn');
     if (!fnManifestWarn.stdout.includes('[WARN]')) throw new Error(`JS manifest warn missing [WARN]: ${fnManifestWarn.stdout}`);
+    if (runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--enforce'], fwNode, 'JS --enforce overrides warn', null, false).status !== 1) {
+      throw new Error('JS --enforce must exit 1 even when manifest mode is warn');
+    }
     if (runSubprocess(process.execPath, [path.join(fnGuard, 'check-runner.mjs'), '--warn', '--only', 'nope'], fwNode, 'JS --warn 0-match', null, false).status !== 2) {
       throw new Error('JS --warn with 0 matched checks must still exit 2');
     }
@@ -1279,6 +1465,9 @@ async function verifyE2ERegressions(pyBin) {
     fs.writeFileSync(path.join(fwPy, '.guardrails', 'manifest.json'), JSON.stringify({ mode: 'warn', counters: { py: 'src/*.py' } }), 'utf8');
     const fpManifestWarn = runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py')], fwPy, 'PY manifest warn');
     if (!fpManifestWarn.stdout.includes('[WARN]')) throw new Error(`PY manifest warn missing [WARN]: ${fpManifestWarn.stdout}`);
+    if (runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py'), '--enforce'], fwPy, 'PY --enforce overrides warn', null, false).status !== 1) {
+      throw new Error('PY --enforce must exit 1 even when manifest mode is warn');
+    }
     if (runSubprocess(pyBin, ['-B', path.join(fpGuard, 'check_runner.py'), '--warn', '--only', 'nope'], fwPy, 'PY --warn 0-match', null, false).status !== 2) {
       throw new Error('PY --warn with 0 matched checks must still exit 2');
     }
@@ -1310,7 +1499,7 @@ function installLinks() {
   for (const target of getTargetDirs()) {
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
     if (stat) {
-      if (stat.isSymbolicLink()) fs.unlinkSync(target);
+      if (stat.isSymbolicLink()) removeDirLink(target);
       else if (stat.isDirectory() && fs.readdirSync(target).length === 0) fs.rmdirSync(target);
       else throw new Error(`Refusing to overwrite non-empty non-link path ${normalizePath(target)}`);
     }
@@ -1375,14 +1564,22 @@ async function verifyGuardrailsCliAndFixtures(pyBin) {
       fs.writeFileSync(path.join(f1, 'service', 'src', 'main', 'java', 'com', 'pure', 'service', `S${i}.java`), 'package com.pure.service;\nclass S' + i + ' {}\n', 'utf8');
     }
     const doc1 = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f1, '--json'], sandbox, 'doctor pure-java').stdout);
-    if (doc1.recommendation.runnerStack !== 'java' || !doc1.recommendation.enabled.includes('java-index')) {
-      throw new Error(`Pure Java fixture should enable java-index: ${JSON.stringify(doc1.recommendation)}`);
+    if (
+      doc1.stacks.java.moduleDir !== 'service'
+      || doc1.recommendation.runnerStack !== 'java'
+      || doc1.recommendation.channel !== 'local'
+      || !doc1.recommendation.enabled.includes('java-index')
+    ) {
+      throw new Error(`Pure Java fixture recommendation mismatch: ${JSON.stringify({ mod: doc1.stacks.java.moduleDir, rec: doc1.recommendation })}`);
     }
     runSubprocess(process.execPath, [cliPath, 'install', f1, '--tier', 'full'], sandbox, 'install pure-java');
     const modPrefix1 = doc1.stacks.java.moduleDir === '.' ? '' : doc1.stacks.java.moduleDir;
     const pkgPath1 = doc1.stacks.java.rootPackage.replaceAll('.', '/');
     const javaDest1 = path.join(f1, modPrefix1, 'src', 'test', 'java', pkgPath1, 'guardrails');
-    for (const fName of ['GuardrailSupport.java', 'IndexGuardrailTest.java', 'ConfigSecretGuardrailTest.java', 'ArchitectureGuardrailTest.java']) {
+    for (const fName of [
+      'GuardrailSupport.java', 'IndexGuardrailTest.java', 'ConfigSecretGuardrailTest.java',
+      'MigrationGuardrailTest.java', 'ArchitectureGuardrailTest.java',
+    ]) {
       if (!fs.existsSync(path.join(javaDest1, fName))) throw new Error(`Pure Java install missing ${fName}`);
     }
 
@@ -1520,13 +1717,204 @@ async function verifyGuardrailsCliAndFixtures(pyBin) {
       if (fs.existsSync(path.join(f5, rel))) throw new Error(`remove --purge-owned did not delete owned file: ${rel}`);
     }
 
-    console.log('[PASS] guardrails.mjs 5-archetype fixture suite verified');
+    // 6. Enterprise Spring Boot multi-module (app wins over common, stray docs/package.json ignored,
+    //    .gitlab-ci.yml mvn test -> existing-test channel, ENC=() & CORP_KEY: sniffed without leaking values)
+    const f6 = path.join(sandbox, 'springboot-enterprise');
+    fs.mkdirSync(path.join(f6, 'common', 'src', 'main', 'java', 'com', 'corp', 'common'), { recursive: true });
+    fs.mkdirSync(path.join(f6, 'app', 'src', 'main', 'java', 'com', 'corp', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(f6, 'app', 'src', 'main', 'resources'), { recursive: true });
+    fs.mkdirSync(path.join(f6, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(f6, 'pom.xml'), '<project><packaging>pom</packaging><modules><module>common</module><module>app</module></modules></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f6, 'common', 'pom.xml'), '<project><artifactId>common</artifactId></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f6, 'common', 'src', 'main', 'java', 'com', 'corp', 'common', 'CommonDto.java'), 'package com.corp.common;\npublic class CommonDto {}\n', 'utf8');
+    fs.writeFileSync(path.join(f6, 'app', 'pom.xml'), '<project><dependencies><dependency><artifactId>spring-boot-starter-test</artifactId></dependency></dependencies></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f6, 'app', 'src', 'main', 'java', 'com', 'corp', 'app', 'CorpApplication.java'), 'package com.corp.app;\n@org.springframework.boot.autoconfigure.SpringBootApplication\npublic class CorpApplication {}\n', 'utf8');
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(f6, 'app', 'src', 'main', 'java', 'com', 'corp', 'app', `Service${i}.java`), 'package com.corp.app;\nclass Service' + i + ' {}\n', 'utf8');
+    }
+    fs.writeFileSync(path.join(f6, 'docs', 'package.json'), JSON.stringify({ name: 'docs-only' }), 'utf8');
+    fs.writeFileSync(path.join(f6, '.gitlab-ci.yml'), 'test:\n  script:\n    - mvn test\n', 'utf8');
+    fs.writeFileSync(
+      path.join(f6, 'app', 'src', 'main', 'resources', 'application.yml'),
+      'spring:\n  datasource:\n    password: "ENC=(secretCipher99)"\nredis:\n  password: CORP_KEY:redis_alias_2\napi:\n  secret-key: CORP_KEY:db_alias_1\n',
+      'utf8',
+    );
+    const doc6Raw = runSubprocess(process.execPath, [cliPath, 'doctor', f6, '--json'], sandbox, 'doctor springboot-enterprise').stdout;
+    for (const leaked of ['secretCipher99', 'db_alias_1', 'redis_alias_2']) {
+      if (doc6Raw.includes(leaked)) throw new Error(`doctor leaked secret payload: ${leaked}`);
+    }
+    const d6 = JSON.parse(doc6Raw);
+    const expectedVerify6 = 'mvn -pl app -am test -Dtest=*GuardrailTest -DfailIfNoTests=false -Dguardrails.mode=enforce';
+    if (
+      d6.stacks.java.moduleDir !== 'app'
+      || d6.recommendation.runnerStack !== 'java'
+      || !d6.integration.ciRunsExistingTests
+      || d6.recommendation.channel !== 'existing-test'
+      || d6.recommendation.localVerifyCommand !== expectedVerify6
+      || d6.recommendation.stateClassification !== 2
+    ) {
+      throw new Error(`Spring Boot enterprise doctor mismatch: ${JSON.stringify({ mod: d6.stacks.java.moduleDir, int: d6.integration, rec: d6.recommendation })}`);
+    }
+    if (!d6.existingTools.secretManagement.recognizedMarkers.includes('ENC=(...)')) {
+      throw new Error(`Missing ENC=(...) marker: ${JSON.stringify(d6.existingTools.secretManagement)}`);
+    }
+    if (!d6.existingTools.secretManagement.customWrappers.some((w) => w.shape === 'CORP_KEY:...' && w.count === 2)) {
+      throw new Error(`Missing CORP_KEY:... wrapper: ${JSON.stringify(d6.existingTools.secretManagement)}`);
+    }
+    const conflictCodes6 = new Set(d6.recommendation.conflicts.map((c) => c.code));
+    if (!conflictCodes6.has('CUSTOM_SECRET_FORMAT_DETECTED') || !conflictCodes6.has('ARCHUNIT_DEP_MISSING')) {
+      throw new Error(`Expected CUSTOM_SECRET_FORMAT_DETECTED & ARCHUNIT_DEP_MISSING: ${JSON.stringify(d6.recommendation.conflicts)}`);
+    }
+    runSubprocess(
+      process.execPath,
+      [cliPath, 'install', f6, '--channel', 'existing-test', '--safe-secret-pattern', '^CORP_KEY:[A-Za-z0-9_-]+$', '--disable', 'java-arch'],
+      sandbox,
+      'install springboot-enterprise',
+    );
+    const m6 = JSON.parse(fs.readFileSync(path.join(f6, '.guardrails', 'manifest.json'), 'utf8'));
+    if (m6.channel !== 'existing-test' || !m6.secretSafePatterns.includes('^CORP_KEY:[A-Za-z0-9_-]+$')) {
+      throw new Error(`Manifest missing channel/secretSafePatterns: ${JSON.stringify(m6)}`);
+    }
+    const javaDest6 = path.join(f6, 'app', 'src', 'test', 'java', 'com', 'corp', 'guardrails');
+    if (d6.stacks.java.rootPackage !== 'com.corp') {
+      throw new Error(`Expected shared rootPackage com.corp across common & app, got ${d6.stacks.java.rootPackage}`);
+    }
+    if (fs.existsSync(path.join(javaDest6, 'ArchitectureGuardrailTest.java'))) {
+      throw new Error('Disabled java-arch should not write ArchitectureGuardrailTest.java');
+    }
+    for (const fName of ['GuardrailSupport.java', 'IndexGuardrailTest.java', 'ConfigSecretGuardrailTest.java']) {
+      if (!fs.existsSync(path.join(javaDest6, fName))) throw new Error(`Enterprise install missing ${fName}`);
+    }
+    const doc6After = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f6, '--json'], sandbox, 'doctor springboot-enterprise post-install').stdout);
+    const afterCodes6 = new Set(doc6After.recommendation.conflicts.map((c) => c.code));
+    if (afterCodes6.has('CUSTOM_SECRET_FORMAT_DETECTED') || afterCodes6.has('ARCHUNIT_DEP_MISSING')) {
+      throw new Error(`Post-install doctor still flagged resolved conflicts: ${JSON.stringify(doc6After.recommendation.conflicts)}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'upgrade', f6], sandbox, 'upgrade springboot-enterprise');
+    const m6Up = JSON.parse(fs.readFileSync(path.join(f6, '.guardrails', 'manifest.json'), 'utf8'));
+    if (m6Up.channel !== 'existing-test' || !m6Up.secretSafePatterns.includes('^CORP_KEY:[A-Za-z0-9_-]+$')) {
+      throw new Error(`upgrade did not preserve channel/secretSafePatterns: ${JSON.stringify(m6Up)}`);
+    }
+
+    // 7. Nested Maven (<modules> recursion) + Gradle Version Catalog (libs.versions.toml) + Multi-App conflict
+    const f7 = path.join(sandbox, 'nested-maven-multiapp');
+    fs.mkdirSync(path.join(f7, 'services', 'order-service', 'src', 'main', 'java', 'com', 'acme', 'order'), { recursive: true });
+    fs.mkdirSync(path.join(f7, 'services', 'billing-service', 'src', 'main', 'java', 'com', 'acme', 'billing'), { recursive: true });
+    fs.writeFileSync(path.join(f7, 'pom.xml'), '<project><packaging>pom</packaging><modules><module>services</module></modules></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f7, 'services', 'pom.xml'), '<project><packaging>pom</packaging><modules><module>order-service</module><module>billing-service</module></modules></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f7, 'services', 'order-service', 'pom.xml'), '<project><artifactId>order-service</artifactId></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f7, 'services', 'billing-service', 'pom.xml'), '<project><artifactId>billing-service</artifactId></project>\n', 'utf8');
+    fs.writeFileSync(path.join(f7, 'services', 'order-service', 'src', 'main', 'java', 'com', 'acme', 'order', 'OrderApp.java'), 'package com.acme.order;\n@org.springframework.boot.autoconfigure.SpringBootApplication\npublic class OrderApp {}\n', 'utf8');
+    fs.writeFileSync(path.join(f7, 'services', 'billing-service', 'src', 'main', 'java', 'com', 'acme', 'billing', 'BillingApp.java'), 'package com.acme.billing;\n@org.springframework.boot.autoconfigure.SpringBootApplication\npublic class BillingApp {}\n', 'utf8');
+    const d7 = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f7, '--json'], sandbox, 'doctor nested maven').stdout);
+    if (!d7.stacks.java.detected || d7.stacks.java.appModules.length !== 2 || d7.stacks.java.rootPackage !== 'com.acme') {
+      throw new Error(`Nested Maven discovery failed: ${JSON.stringify(d7.stacks.java)}`);
+    }
+    if (!d7.recommendation.conflicts.some((c) => c.code === 'MULTI_APP_JAVA_REPO') || d7.recommendation.stateClassification !== 2) {
+      throw new Error(`Expected MULTI_APP_JAVA_REPO conflict and state 2: ${JSON.stringify(d7.recommendation)}`);
+    }
+
+    const f7g = path.join(sandbox, 'gradle-catalog');
+    fs.mkdirSync(path.join(f7g, 'gradle'), { recursive: true });
+    fs.mkdirSync(path.join(f7g, 'src', 'main', 'java', 'com', 'cat'), { recursive: true });
+    fs.writeFileSync(path.join(f7g, 'build.gradle.kts'), 'plugins { java }\n', 'utf8');
+    fs.writeFileSync(path.join(f7g, 'gradle', 'libs.versions.toml'), '[libraries]\nflyway = "org.flywaydb:flyway-core:10.0.0"\narchunit = "com.tngtech.archunit:archunit-junit5:1.4.1"\n', 'utf8');
+    fs.writeFileSync(path.join(f7g, 'src', 'main', 'java', 'com', 'cat', 'App.java'), 'package com.cat;\npublic class App {}\n', 'utf8');
+    const d7g = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f7g, '--json'], sandbox, 'doctor gradle catalog').stdout);
+    if (!d7g.stacks.java.features.flyway || !d7g.stacks.java.features.archunit) {
+      throw new Error(`Gradle Version Catalog detection failed: ${JSON.stringify(d7g.stacks.java.features)}`);
+    }
+
+    // 8. Node repo without .env*, envIgnoreVars/srcDirs, slim self-test, upgrade/promote, anchors + git hook + remove, Go & Python custom secret
+    const f8 = path.join(sandbox, 'node-no-env');
+    fs.mkdirSync(path.join(f8, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(f8, 'docs', 'ai-context'), { recursive: true });
+    fs.mkdirSync(path.join(f8, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(f8, 'workers'), { recursive: true });
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(f8, 'src', `mod${i}.ts`), `export const m${i} = ${i};\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(f8, 'package.json'), JSON.stringify({ name: 'no-env-app', scripts: { test: 'echo ok' } }), 'utf8');
+    fs.writeFileSync(path.join(f8, 'CLAUDE.md'), '# Claude Rules\n', 'utf8');
+    fs.writeFileSync(path.join(f8, 'docs', 'ai-context', 'engineering-index.md'), '# Index\n[Mod0](../../src/mod0.ts)\n', 'utf8');
+    const d8 = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', f8, '--json'], sandbox, 'doctor node-no-env').stdout);
+    if (d8.recommendation.enabled.includes('env-parity') || !d8.recommendation.skipped['env-parity']) {
+      throw new Error(`Node repo without .env* must skip env-parity: ${JSON.stringify(d8.recommendation)}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'install', f8, '--install-git-hook'], sandbox, 'install node-no-env with hook');
+    const f8Runner = path.join(f8, 'scripts', 'guardrails', 'check-runner.mjs');
+    const fullRunnerLines = splitLines(fs.readFileSync(path.join(REPO_ROOT, 'assets', 'common', 'check-runner.mjs'), 'utf8')).length;
+    const slimRunnerLines = splitLines(fs.readFileSync(f8Runner, 'utf8')).length;
+    if (slimRunnerLines >= fullRunnerLines - 20) {
+      throw new Error(`Slim deployed runner (${slimRunnerLines}) was not trimmed compared to full (${fullRunnerLines})`);
+    }
+    runSubprocess(process.execPath, [f8Runner, '--self-test'], f8, 'slim check-runner.mjs --self-test');
+    runSubprocess(process.execPath, [f8Runner], f8, 'node-no-env check-runner pass without .env');
+    if (!fs.existsSync(path.join(f8, 'AGENTS.md')) || !fs.readFileSync(path.join(f8, 'CLAUDE.md'), 'utf8').includes('[engineering-guardrails]')) {
+      throw new Error('install did not wire AGENTS.md / CLAUDE.md');
+    }
+    if (!fs.existsSync(path.join(f8, '.git', 'hooks', 'pre-push'))) {
+      throw new Error('install --install-git-hook did not write .git/hooks/pre-push');
+    }
+    runSubprocess(process.execPath, [cliPath, 'promote', f8], sandbox, 'promote node-no-env');
+    if (JSON.parse(fs.readFileSync(path.join(f8, '.guardrails', 'manifest.json'), 'utf8')).mode !== 'enforce') {
+      throw new Error('promote did not switch manifest mode to enforce');
+    }
+    // Enable env-parity with envIgnoreVars + srcDirs + VERCEL_ENV, then disable via upgrade
+    fs.writeFileSync(path.join(f8, '.env.example'), 'DECLARED=1\n', 'utf8');
+    fs.writeFileSync(path.join(f8, 'workers', 'job.ts'), 'export const x = process.env.DECLARED + process.env.VERCEL_ENV + process.env.CORP_RT_FOO;\n', 'utf8');
+    runSubprocess(process.execPath, [cliPath, 'upgrade', f8, '--enable', 'env-parity'], sandbox, 'upgrade --enable env-parity');
+    const m8 = JSON.parse(fs.readFileSync(path.join(f8, '.guardrails', 'manifest.json'), 'utf8'));
+    m8.envIgnoreVars = ['CORP_RT_*'];
+    m8.srcDirs = ['workers'];
+    fs.writeFileSync(path.join(f8, '.guardrails', 'manifest.json'), JSON.stringify(m8, null, 2), 'utf8');
+    runSubprocess(process.execPath, [f8Runner, '--enforce'], f8, 'env-parity with envIgnoreVars + srcDirs + VERCEL_ENV');
+    runSubprocess(process.execPath, [cliPath, 'upgrade', f8, '--disable', 'env-parity'], sandbox, 'upgrade --disable env-parity');
+    if (fs.existsSync(path.join(f8, 'scripts', 'guardrails', 'checks', 'check-env-parity.mjs'))) {
+      throw new Error('upgrade --disable env-parity did not remove check-env-parity.mjs');
+    }
+    runSubprocess(process.execPath, [cliPath, 'remove', f8], sandbox, 'remove node-no-env');
+    if (fs.existsSync(path.join(f8, 'AGENTS.md')) || fs.existsSync(path.join(f8, '.git', 'hooks', 'pre-push'))) {
+      throw new Error('remove did not clean AGENTS.md or .git/hooks/pre-push');
+    }
+    if (fs.readFileSync(path.join(f8, 'CLAUDE.md'), 'utf8').includes('[engineering-guardrails]')) {
+      throw new Error('remove did not strip CLAUDE.md guardrail pointer');
+    }
+
+    // Go repository fallback + Python custom secret sniffing
+    const fGo = path.join(sandbox, 'go-svc');
+    fs.mkdirSync(fGo, { recursive: true });
+    fs.writeFileSync(path.join(fGo, 'go.mod'), 'module example.com/svc\n', 'utf8');
+    fs.writeFileSync(path.join(fGo, 'main.go'), 'package main\nfunc main() {}\n', 'utf8');
+    const dGo = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', fGo, '--json'], sandbox, 'doctor go repo').stdout);
+    if (!dGo.stacks.other.detected || dGo.recommendation.runnerStack !== 'node' || !dGo.recommendation.enabled.includes('index')) {
+      throw new Error(`Go repo doctor mismatch: ${JSON.stringify(dGo)}`);
+    }
+    runSubprocess(process.execPath, [cliPath, 'install', fGo], sandbox, 'install go repo');
+    if (!fs.readFileSync(path.join(fGo, 'AGENTS.md'), 'utf8').includes('go vet')) {
+      throw new Error('Go repo AGENTS.md missing native tool hint');
+    }
+
+    const fPyCust = path.join(sandbox, 'py-custom-secret');
+    fs.mkdirSync(path.join(fPyCust, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(fPyCust, 'src'), { recursive: true });
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(fPyCust, 'src', `mod${i}.py`), `VAL_${i} = ${i}\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(fPyCust, 'pyproject.toml'), '[project]\nname = "pycust"\n', 'utf8');
+    fs.writeFileSync(path.join(fPyCust, 'config', 'app.yml'), 'db:\n  password: "MYSEC(prod99)"\n', 'utf8');
+    const dPyCust = JSON.parse(runSubprocess(process.execPath, [cliPath, 'doctor', fPyCust, '--json'], sandbox, 'doctor py custom secret').stdout);
+    if (!dPyCust.recommendation.conflicts.some((c) => c.code === 'CUSTOM_SECRET_FORMAT_DETECTED')) {
+      throw new Error(`Python config custom secret shape not detected: ${JSON.stringify(dPyCust)}`);
+    }
+
+    console.log('[PASS] guardrails.mjs 6-archetype fixture suite verified');
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 }
 
-async function verifyAll(checkLinks) {
+async function verifyAll(checkLinks, skipJava = false) {
   checkNoSecretLiterals();
   const skillPath = path.join(REPO_ROOT, 'SKILL.md');
   const skillContent = fs.readFileSync(skillPath, 'utf8');
@@ -1561,9 +1949,14 @@ async function verifyAll(checkLinks) {
   if (linkErrors.length > 0) throw new Error(linkErrors.join('\n'));
   console.log(`[PASS] Markdown relative links verified across ${mdFiles.length} file(s)`);
 
-  checkJavaTemplates();
-
   const pyBin = resolvePythonBin();
+  if (skipJava) {
+    console.log('[SKIP] Java template compile & behavioral suite (--skip-java)');
+    verifyCrossLanguageSecretParity(pyBin, null);
+  } else {
+    checkJavaTemplates(pyBin);
+  }
+
   for (const [cmd, args, label] of [
     [process.execPath, [path.join(REPO_ROOT, 'assets', 'common', 'check-runner.mjs'), '--self-test'], 'check-runner.mjs --self-test'],
     [pyBin, ['-B', path.join(REPO_ROOT, 'assets', 'common', 'check_runner.py'), '--self-test'], 'check_runner.py --self-test'],
@@ -1589,7 +1982,8 @@ function runSelfTests() {
     if (getTargetDirs(fakeHome).length !== 2) throw new Error('Default getTargetDirs should return 2 targets');
     fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
     fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
-    if (getTargetDirs(fakeHome).length !== 4) throw new Error('getTargetDirs should include .claude & .codex when parent dirs exist');
+    fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
+    if (getTargetDirs(fakeHome).length !== 5) throw new Error('getTargetDirs should include .claude, .codex & .cursor when parent dirs exist');
     const mdFile = path.join(tmpDir, 'sample.md');
     fs.writeFileSync(mdFile, '[ok](https://example.com)\n`[ignored](./x.md)`\n[bad](./missing.md)\n', 'utf8');
     if (checkMarkdownLinks(mdFile).length !== 1) throw new Error('Should catch 1 broken link');
@@ -1602,7 +1996,7 @@ function runSelfTests() {
 async function main() {
   const args = new Set(process.argv.slice(2));
   for (const a of args) {
-    if (a !== '--self-test' && a !== '--check-links' && a !== '--install-links') {
+    if (a !== '--self-test' && a !== '--check-links' && a !== '--install-links' && a !== '--skip-java') {
       console.error(`[ERROR] Unknown argument: ${a}`);
       process.exit(2);
     }
@@ -1610,7 +2004,7 @@ async function main() {
   try {
     if (args.has('--self-test')) runSelfTests();
     if (args.has('--install-links')) installLinks();
-    await verifyAll(args.has('--check-links') || args.has('--install-links'));
+    await verifyAll(args.has('--check-links') || args.has('--install-links'), args.has('--skip-java'));
   } catch (err) {
     console.error(`[FAIL] ${err.message}`);
     process.exit(1);

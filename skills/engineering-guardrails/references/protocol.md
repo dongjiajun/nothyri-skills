@@ -1,72 +1,65 @@
-# Engineering Guardrails 核心协议（v3.0）
+# Engineering Guardrails 核心协议（v3.1）
 
-定义确定性脚手架 [`guardrails.mjs`](../assets/tools/guardrails.mjs)、`.guardrails/manifest.json` 资产隔离、Runner/检查单元 CLI 契约、去重原则、索引规范与安全回滚标准。
+定义确定性脚手架 [`guardrails.mjs`](../assets/tools/guardrails.mjs)、`.guardrails/manifest.json` 资产隔离、执行通道、密管分流、Anchor/Hook 双向管理与安全回滚标准。
 
 ## 1. 确定性脚手架 CLI（`assets/tools/guardrails.mjs`）
 
 在 Skill 目录运行（绝不拷贝到目标仓）；无 Node >= 18 时改用 [`manual.md`](./manual.md)：
-- `doctor <repo> [--json]`：只读探测技术栈、workspaces、既有工具（`docsCheck`/`versionSync`/`eslintRestrictedImports`/密钥/Java 静态工具）、护栏状态（`none`/`legacy`/`v3`）、冲突与去重推荐。
-- `install <repo> [--dry-run] [--tier lite|full] [--mode warn|enforce] [--enable a,b] [--disable c,d]`：写入托管文件与 `.guardrails/manifest.json`。
-- `adopt <repo> [--dry-run] [--mode warn|enforce]`：接管旧版护栏，清理退役重复文件（如旧 `RepoGuardrailTest.java`），将既有基线/白名单/自定义脚本与索引记入 `owned`。
-- `upgrade <repo> [--dry-run] [--force]`：比对 `managed` SHA-256；手改托管文件默认保留（`[KEEP-MODIFIED]`），`--force` 覆盖。
-- `status <repo> [--json]`：盘点版本、模式及 `managed` 漂移/缺失状态。
-- `remove <repo> [--dry-run] [--purge-owned]`：默认仅删 `managed` 与 `.guardrails/manifest.json`，不触碰 `owned`。
+- `doctor <repo> [--json]`：只读探测技术栈（含 Go/Rust/.NET、Gradle `libs.versions.toml`、嵌套 Maven `<modules>`）、Java 公共 `rootPackage`、多应用冲突（`MULTI_APP_JAVA_REPO`）、CI 既有测试、跨语言密文形态（Java 配置 + Python `config/*.yml|toml|ini` + `.env*`）与推荐 `channel` / `localVerifyCommand`。
+- `install <repo> [--dry-run] [--channel local|existing-test|ci] [--runner auto|java|node|python] [--tier lite|full] [--mode warn|enforce] [--safe-secret-pattern <re>] [--enable a,b] [--disable c,d] [--no-anchors] [--install-git-hook] [--include-full-selftest]`：落盘精简托管文件、owned `archunit.properties`（启用 `java-arch` 时）、`.guardrails/manifest.json` 与锚点指针。
+- `adopt <repo> [...]`：接管旧版护栏，清理 `RepoGuardrailTest.java` 等退役重复文件，保留 `owned` 与既有 `secretSafePatterns`。
+- `upgrade <repo> [--dry-run] [--force] [--channel ...] [--tier ...] [--mode ...] [--runner ...] [--enable ...] [--disable ...] [--safe-secret-pattern ...] [--no-anchors] [--install-git-hook] [--include-full-selftest]`：重算计划并同步更新/清理退役托管文件；手改托管文件默认保留（`[KEEP-MODIFIED]`）。
+- `promote <repo> [--dry-run]`：等价于 `upgrade <repo> --mode enforce`，用于观察期稳定后一键转正。
+- `status <repo> [--json]` / `remove <repo> [--dry-run] [--purge-owned]`：`remove` 除删除 `managed` 与 `manifest.json` 外，自动剔除 CLI 注入的 `AGENTS.md` 锚点、`CLAUDE.md`/`GEMINI.md` 指针、`package.json#guardrails` 与 `.git/hooks/pre-push` 块，绝不误删 `owned`。
 
-## 2. `.guardrails/manifest.json` 与资产隔离
+## 2. 执行通道（`channel`）、精简落盘与 `.guardrails/manifest.json`
 
 ```json
 {
-  "skillVersion": "3.0.0",
+  "skillVersion": "3.1.0",
+  "channel": "existing-test",
   "tier": "full",
   "mode": "warn",
-  "enabled": ["index", "env", "java-config", "java-migration", "java-arch"],
-  "skipped": [{ "id": "java-index", "reason": "covered by root runner index check" }],
-  "managed": { "scripts/guardrails/check-runner.mjs": "<sha256>" },
-  "owned": ["scripts/guardrails/baselines/**", "docs/ai-context/engineering-index.md"],
+  "enabled": ["java-index", "java-config", "java-arch"],
+  "skipped": { "java-migration": "flyway not detected" },
+  "secretSafePatterns": ["^CORP_KEY:[A-Za-z0-9_-]+$"],
+  "envIgnoreVars": ["VERCEL_*"],
+  "srcDirs": ["workers"],
+  "managed": { "backend/src/test/java/com/corp/guardrails/GuardrailSupport.java": "<sha256>" },
+  "owned": ["docs/ai-context/engineering-index.md", "backend/src/test/resources/archunit.properties"],
   "counters": {}
 }
 ```
 
-- **托管 vs 自有**：所有托管脚本/模板顶部携带 `@guardrails-version 3.0.0` 与 `@guardrails-managed`；项目自有资产（`baselines/**`、`guardrails-*`、`guardrails-archunit-store/**`、自定义 `check-project-*`/`ProjectGuardrailTest.java`、工程索引）归属 `owned`，升级或默认卸载**永不覆盖或删除**。
-- **`warn` vs `enforce`**：`mode: "warn"` 或 CLI `--warn` 下，规则违规打印 `[WARN]` 并退出 `0`；运行时错误、超时或 `0 checked` 仍退出 `2`。
+- **三通道策略**：`local`（无 CI 审批默认，落索引+快速本地检验，跳过重型 `java-migration`）；`existing-test`（已有 CI 跑既有测试，默认 `mode: "warn"` 保 CI 绿灯，本地 `--enforce` / `-Dguardrails.mode=enforce` 强验）；`ci`（已获 CI 授权，全量强制卡点）。
+- **精简落盘（Slim Deploy）**：`install`/`adopt`/`upgrade` 默认裁剪公共脚本中 `# guardrails:selftest-full-start..end` 大段临时目录测试，减少 ~30–40% 目标仓托管体积（仍保留核心 `--self-test` 冒烟，可用 `--include-full-selftest` 保留全量）。
+- **托管 vs 自有**：托管脚本带 `@guardrails-version 3.1.0` 与 `@guardrails-managed`；`baselines/**`、`archunit.properties`、`guardrails-*`、`guardrails-archunit-store/**`、自定义检查与索引归属 `owned`。
 
-## 3. 同类检查全仓只实现一次（One-Check-One-Owner）
+## 3. 密管误报分流与单一归属原则
 
-| 能力域 | 单一归属策略 |
-|---|---|
-| 工程索引同步 | 混合仓由根部 Node/Python Runner 唯一持有 `index`，**跳过 `java-index`**；仅纯 Java 仓启用 `IndexGuardrailTest` |
-| 文档链接/计数 | 已有 `docsCheck`（如 `DOCS-CHECK`）时复用其范围，`index` 聚焦 Golden Path，不新增冲突计数哨兵 |
-| 契约/版本同步 | 已有 `versionSync` 脚本时跳过 `contract-version` |
-| 依赖边界 | 已有成熟 ESLint `no-restricted-imports` / `import-linter` / ArchUnit 时直接复用扩展 |
+- **密管误报分流**：四端（CLI/Node/Python/Java）对齐识别 `ENC(...)`/`ENC=(...)`/`ENC[...]`/`SM4(...)`/`AES(...)`/`{cipher}`/`kms://`/`vault://`/`nacos://`/`apollo://` 及占位词（`changeme`/`placeholder`/`example`/`none`）；自定义密文格式通过 `manifest.json#secretSafePatterns`（`--safe-secret-pattern`）放行或 `--disable` 跳过，**严禁将合规密文冻结进 `allowlist`/`baseline`**。
+- **One-Check-One-Owner**：根有 `package.json`/`pyproject.toml` 时由根 Runner 持有 `index` 并跳过 `java-index`；若仓库无 `.env*` 或配置/迁移文件，自动跳过 `env-parity` / `python-config` 避免空检退出 `2`。
 
-## 4. 根部 Runner CLI、脱敏与基线契约
+## 4. Runner CLI、安全脱敏与 Agent/Git Hook 闭环
 
-- **模板配对**：Node >= 18 用 [`check-runner.mjs`](../assets/common/check-runner.mjs) + [`check-index-sync.mjs`](../assets/common/check-index-sync.mjs) + [`check-env-parity.mjs`](../assets/common/check-env-parity.mjs)；Python >= 3.8 用 [`check_runner.py`](../assets/common/check_runner.py) + [`check_index_sync.py`](../assets/common/check_index_sync.py) + [`check_config_and_migrations.py`](../assets/common/check_config_and_migrations.py)（全仓根部唯一一套，禁跨子包重复拷贝）。
-- **Runner 参数**：支持无参默认校验（`0` 过 / `1` 违 / `2` 错或超时或 `0 checked`）、`--self-test`、`--only`、`--checks-dir`、`--warn`、`--fix`（安全自愈：对齐已注册计数器、修剪已解决基线、追加未归档迁移校验和，**不篡改已归档哈希或冻结新违规**）、`--prune-resolved`、`--update-baseline`（仅限首次引入新单元）。
-- **安全与脱敏**：`gitRoot` 为实路径越界边界；禁软链 `checks/`；`30s` 超时杀子进程树；`redactSecrets` 机械抹除密钥、`Bearer`、URL 密码与 PEM；`.env*` 采用 3 态 Git 过滤（已追踪或未忽略必扫）；多重集基线按 `<rule-id>|<slash/rel/path>|<stable-anchor>` 匹配。
+- **模板配对**：Node >= 18 用 [`check-runner.mjs`](../assets/common/check-runner.mjs) + [`check-index-sync.mjs`](../assets/common/check-index-sync.mjs) + [`check-env-parity.mjs`](../assets/common/check-env-parity.mjs)；Python >= 3.8 用 [`check_runner.py`](../assets/common/check_runner.py) + [`check_index_sync.py`](../assets/common/check_index_sync.py) + [`check_config_and_migrations.py`](../assets/common/check_config_and_migrations.py)。
+- **Runner 参数**：无参校验（`0` 过 / `1` 违 / `2` 错或超时或 `0 checked`）、`--self-test`、`--only`、`--checks-dir`、`--warn`、`--enforce`、`--fix`、`--prune-resolved`、`--update-baseline`。
+- **可选执行闭环**：传 `--install-git-hook` 可在本地写入未入库 `.git/hooks/pre-push` 定界块；或由团队在 Agent Harness 配置 `PostToolUse` 钩子自动执行强验命令：
 
-## 5. 受检工程索引（`engineering-index.md`）与 `AGENTS.md` 合并策略
+```json
+{ "hooks": { "PostToolUse": [{ "matcher": "Write|Edit", "command": "node scripts/guardrails/check-runner.mjs --enforce" }] } }
+```
 
-- **索引落点与预算**：优先 `docs/ai-context/engineering-index.md`（或 `scripts/guardrails/engineering-index.md`），严格 `<= 120` 行；`golden-path=<rel>` 相对仓根，普通 `[文](link)` 相对索引所在目录；**严禁出现本机绝对路径**。
-- **计数器默认关闭**：`manifest.json` 默认 `"counters": {}`；仅当确需受管统计时显式注册 `{"<key>": "<glob>"}`，未注册计数哨兵必报错。
+## 5. 工程索引、`AGENTS.md` 与安全回滚
+
+- **高信号索引**：`docs/ai-context/engineering-index.md`（`<= 120` 行），含 1–3 条 `golden-path=<rel>`、边界禁忌、密管约定与强验命令；`counters` 默认 `{}`：
 
 ```markdown
-<!-- minimal engineering-index.md skeleton -->
 # Engineering Context Index
-- Core Entry: [App Entry](../../src/app.ts) <!-- GUARDRAIL: golden-path=src/app.ts -->
-- Gate: run `node scripts/guardrails/check-runner.mjs` before commit.
+- Golden Path (Order Flow): [OrderService](../../app/src/main/java/com/corp/order/OrderService.java) <!-- GUARDRAIL: golden-path=app/src/main/java/com/corp/order/OrderService.java -->
+- Boundaries: Controller 禁返 PO/DO；`@Transactional` 内禁远程 RPC；配置密钥统一走 `ENC=(...)`
+- Local Enforce Check: `mvn -pl app -am test -Dtest=*GuardrailTest -DfailIfNoTests=false -Dguardrails.mode=enforce`
 ```
 
-- **合并式 `AGENTS.md` 注入**：跟随目标文件既有语言（中/英）；若已有验证/命令表（Verification / Checks / 校验命令），幂等追加一行并保留原有结构；仅当无验证表时才追加 `<= 30` 行 `<!-- BEGIN engineering-guardrails -->` ... `<!-- END engineering-guardrails -->` 定界块；若存在 `CLAUDE.md` / `GEMINI.md`，仅末尾补单行指针。禁写本机绝对路径、no-op 负向句或特定 harness 术语。
-
-```markdown
-<!-- BEGIN engineering-guardrails (fallback when no verification table exists) -->
-- Engineering Index: [engineering-index.md](docs/ai-context/engineering-index.md)
-- Guardrails Check: `<local verify cmd>` (fix safe drift: `<--fix cmd>`)
-<!-- END engineering-guardrails -->
-```
-
-## 6. 安全回滚与核验单 7 项
-
-- **回滚禁令**：严禁 `git checkout -- .`、`git restore .`、`git reset --hard` 或 `git clean`；优先运行 `node <skill>/assets/tools/guardrails.mjs remove <repo>`（或精确删除清单文件并移除 `[engineering-guardrails]` 行/定界块与 `"guardrails"` script）。
-- **核验单 7 项**：① 准入态位、档位/模式与事前脏工作区快照；② 业务/生产 `git diff=0` 证明；③ `managed` 与 `owned` 落盘清单；④ 去重裁决与存量挂载清单；⑤ `--self-test` / 原生测试、默认校验与原测试前后对比；⑥ 人工挑选的 Golden Path 说明；⑦ 精确无损回滚/卸载命令。
+- **合并锚点与回滚**：`guardrails.mjs` 默认在 `AGENTS.md` 表格或 `BEGIN/END engineering-guardrails` 块幂等写入（跟随原语言），并在既有 `CLAUDE.md`/`GEMINI.md` 补单行指针（`--no-anchors` 可跳过）。回滚禁 `git checkout -- .` / `reset --hard` / `git clean`，一律执行 `node <skill>/assets/tools/guardrails.mjs remove <repo>`。
+- **《软约束合规核验单》7 项**：① 态位、通道/档位/模式与脏文件快照；② 业务 `git diff=0`；③ `managed`/`owned` 清单；④ 去重与密管分流裁决；⑤ `--self-test` / `localVerifyCommand` / 原测试对比；⑥ Golden Path 与禁忌摘要；⑦ 精确卸载命令。
